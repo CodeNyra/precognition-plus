@@ -10,9 +10,13 @@ form is submitted.
 
 You can add three kinds of rules:
 
-- one of Laravel's rules that Precognition Plus doesn't run yet, like `date_format`;
+- one of Laravel's rules that Precognition Plus doesn't run yet, like `hex_color`;
 - a named rule of your own, from `Validator::extend()`;
 - a rule class of your own, from `php artisan make:rule`.
+
+Each section below builds the same rule, a hex color like `#ff0000`, one of
+these three ways. Pick the one that fits your app, since each stands on its
+own.
 
 ## Setting up
 
@@ -30,21 +34,6 @@ resources/js/
 ├── app.ts
 ├── browser_rules.ts
 └── rules/
-    ├── date_format.ts
-    └── iso_date.ts
-```
-
-```ts
-// resources/js/browser_rules.ts
-import type { RuleValidators } from 'precognition-plus'
-import { date_format } from './rules/date_format'
-import { iso_date } from './rules/iso_date'
-
-// The browser halves by rule name. Keep in step with config/precognition-plus.php.
-export const browserRules: RuleValidators = {
-  date_format,
-  iso_date,
-}
 ```
 
 ```ts
@@ -57,80 +46,72 @@ setupPrecognitionPlus({ rules: browserRules })
 
 ## One of Laravel's rules
 
-Say your forms use `date_format:Y-m-d`.
+Say your forms use Laravel's `hex_color`.
 
 ```php
-'birthday' => ['required', 'date_format:Y-m-d'],
+'background' => ['required', 'hex_color'],
 ```
 
-The PHP half sends that format to the browser and leaves any other to the
-server, the way the package's own `Rules/Email.php` leaves `email:dns` there.
-
-```php
-// app/Browser/DateFormat.php
-namespace App\Browser;
-
-use CodeNyra\PrecognitionPlus\BrowserRule;
-use CodeNyra\PrecognitionPlus\Schema\Field;
-
-final class DateFormat extends BrowserRule
-{
-    public function parameters(array $parameters, Field $field): ?array
-    {
-        return $parameters === ['Y-m-d'] ? $parameters : null;
-    }
-}
-```
+The rule takes no parameters, so it can always go to the browser as it is, and
+`BrowserRule` itself is its PHP half.
 
 ```php
 // config/precognition-plus.php
 'rules' => [
-    'date_format' => App\Browser\DateFormat::class,
+    'hex_color' => CodeNyra\PrecognitionPlus\BrowserRule::class,
 ],
 ```
 
-Laravel checks the format by reading the date and writing it back, so a date
-passes when the day exists and it's written the same way. The browser half
-does the same for four-digit years, and leaves odd ones like `10000` to the
-server.
+The browser half uses Laravel's own pattern. PHP's `$` also lets one trailing
+line break through, so the check allows it too. Anything that isn't text goes
+to the server.
 
 ```ts
-// resources/js/rules/date_format.ts
+// resources/js/rules/hex_color.ts
 import { askServer, type RuleValidator } from 'precognition-plus'
 
-export const date_format: RuleValidator = (value) => {
-  // Laravel takes text or numbers, and a number never matches Y-m-d.
-  if (typeof value !== 'string') return false
-  const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
-  if (!date) return /^-?\d+-\d{2}-\d{2}$/.test(value) ? askServer() : false
-  const [year, month, day] = date.slice(1).map(Number)
-  const parsed = new Date(0)
-  parsed.setUTCFullYear(year, month - 1, day)
-  return parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day
+export const hex_color: RuleValidator = (value) =>
+  typeof value === 'string'
+    ? /^#(?:(?:[0-9a-f]{3}){1,2}|(?:[0-9a-f]{4}){1,2})\n?$/i.test(value)
+    : askServer()
+```
+
+```ts
+// resources/js/browser_rules.ts
+import type { RuleValidators } from 'precognition-plus'
+import { hex_color } from './rules/hex_color'
+
+// The browser halves by rule name. Keep in step with config/precognition-plus.php.
+export const browserRules: RuleValidators = {
+  hex_color,
 }
 ```
 
-The browser shows Laravel's own message for `date_format`, from your
+The browser shows Laravel's own message for `hex_color`, from your
 translations.
+
+When a Laravel rule has parameters the browser can't handle, extend
+`BrowserRule` and return `null` from `parameters()` for those, the way the
+package's own `Rules/Email.php` leaves `email:dns` to the server.
 
 ## A named rule of your own
 
-This rule takes a date written as `yyyy-mm-dd`, and only a day that exists.
+Here the rule is your own, named `color`. It can't be called `hex_color`,
+since Laravel would run its own rule under that name and never yours.
 
 ```php
 // app/Providers/AppServiceProvider.php, in boot()
-Validator::extend('iso_date', fn (string $attribute, mixed $value) => is_string($value)
-    && preg_match('/^(\d{4})-(\d{2})-(\d{2})\z/', $value, $date)
-    && checkdate((int) $date[2], (int) $date[3], (int) $date[1]));
+Validator::extend('color', fn (string $attribute, mixed $value) => is_string($value)
+    && preg_match('/^#(?:(?:[0-9a-f]{3}){1,2}|(?:[0-9a-f]{4}){1,2})$/i', $value));
 ```
 
 ```php
 // lang/en/validation.php
-'iso_date' => 'The :attribute field must be a date like 2024-12-31.',
+'color' => 'The :attribute field must be a color like #ff0000.',
 ```
 
 ```php
-'birthday' => ['required', 'iso_date'],
+'background' => ['required', 'color'],
 ```
 
 It always goes to the browser as it is, so `BrowserRule` itself is its PHP
@@ -139,48 +120,56 @@ half.
 ```php
 // config/precognition-plus.php
 'rules' => [
-    'iso_date' => CodeNyra\PrecognitionPlus\BrowserRule::class,
+    'color' => CodeNyra\PrecognitionPlus\BrowserRule::class,
 ],
 ```
 
-```ts
-// resources/js/rules/iso_date.ts
-import type { RuleValidator } from 'precognition-plus'
+The browser half answers like the PHP one. PHP's `$` also lets one trailing
+line break through, so the check allows it too.
 
-export const iso_date: RuleValidator = (value) => {
-  const date = typeof value === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null
-  if (!date) return false
-  const [year, month, day] = date.slice(1).map(Number)
-  const parsed = new Date(0)
-  parsed.setUTCFullYear(year, month - 1, day)
-  // checkdate() starts at year 1, so 0000 fails here too.
-  return year >= 1 && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day
+```ts
+// resources/js/rules/color.ts
+import { askServer, type RuleValidator } from 'precognition-plus'
+
+export const color: RuleValidator = (value) =>
+  typeof value === 'string'
+    ? /^#(?:(?:[0-9a-f]{3}){1,2}|(?:[0-9a-f]{4}){1,2})\n?$/i.test(value)
+    : askServer()
+```
+
+```ts
+// resources/js/browser_rules.ts
+import type { RuleValidators } from 'precognition-plus'
+import { color } from './rules/color'
+
+// The browser halves by rule name. Keep in step with config/precognition-plus.php.
+export const browserRules: RuleValidators = {
+  color,
 }
 ```
 
-A named rule's parameters, like the `2000` in `iso_date:2000`, reach the check
-as strings in `rule.params`.
+A named rule's parameters, like the `opaque` in `color:opaque`, reach the
+check as strings in `rule.params`.
 
 ## A rule class of your own
 
-Here is the same rule as a class.
+Here the rule is a class.
 
 ```php
-// app/Rules/IsoDate.php
+// app/Rules/Color.php
 namespace App\Rules;
 
 use Closure;
 use Illuminate\Contracts\Validation\ValidationRule;
 
-class IsoDate implements ValidationRule
+class Color implements ValidationRule
 {
-    public const MESSAGE = 'The :attribute field must be a date like 2024-12-31.';
+    public const MESSAGE = 'The :attribute field must be a color like #ff0000.';
 
     public function validate(string $attribute, mixed $value, Closure $fail): void
     {
         if (! is_string($value)
-            || ! preg_match('/^(\d{4})-(\d{2})-(\d{2})\z/', $value, $date)
-            || ! checkdate((int) $date[2], (int) $date[3], (int) $date[1])) {
+            || ! preg_match('/^#(?:(?:[0-9a-f]{3}){1,2}|(?:[0-9a-f]{4}){1,2})$/i', $value)) {
             $fail(self::MESSAGE);
         }
     }
@@ -188,7 +177,7 @@ class IsoDate implements ValidationRule
 ```
 
 ```php
-'birthday' => ['required', new IsoDate],
+'background' => ['required', new Color],
 ```
 
 Laravel only learns a rule class's message when `validate()` calls `$fail()`,
@@ -196,17 +185,17 @@ and the class has no name for the browser to list its check under, so its PHP
 half gives both. With the message in a constant, it's still written once.
 
 ```php
-// app/Browser/IsoDate.php
+// app/Browser/Color.php
 namespace App\Browser;
 
-use App\Rules\IsoDate as Rule;
+use App\Rules\Color as Rule;
 use CodeNyra\PrecognitionPlus\BrowserRule;
 
-final class IsoDate extends BrowserRule
+final class Color extends BrowserRule
 {
     public function name(): ?string
     {
-        return 'iso_date';
+        return 'color';
     }
 
     public function message(): ?string
@@ -221,42 +210,67 @@ Rule classes are listed by class.
 ```php
 // config/precognition-plus.php
 'rules' => [
-    App\Rules\IsoDate::class => App\Browser\IsoDate::class,
+    App\Rules\Color::class => App\Browser\Color::class,
 ],
 ```
 
-The browser half is the `iso_date` check from the section above.
+The browser half is listed under the name `name()` gives. PHP's `$` also lets
+one trailing line break through, so the check allows it too.
+
+```ts
+// resources/js/rules/color.ts
+import { askServer, type RuleValidator } from 'precognition-plus'
+
+export const color: RuleValidator = (value) =>
+  typeof value === 'string'
+    ? /^#(?:(?:[0-9a-f]{3}){1,2}|(?:[0-9a-f]{4}){1,2})\n?$/i.test(value)
+    : askServer()
+```
+
+```ts
+// resources/js/browser_rules.ts
+import type { RuleValidators } from 'precognition-plus'
+import { color } from './rules/color'
+
+// The browser halves by rule name. Keep in step with config/precognition-plus.php.
+export const browserRules: RuleValidators = {
+  color,
+}
+```
 
 ### Options
 
 When a rule class takes options, its PHP half gets the rule in its constructor
-and sends them as parameters.
+and sends them as parameters. Say `new Color(alpha: false)` turns away colors
+with an alpha channel, like `#ff000080`.
 
 ```php
-// app/Rules/IsoDate.php
-public function __construct(public readonly int $from = 1) {}
+// app/Rules/Color.php
+public function __construct(public readonly bool $alpha = true) {}
 
-// validate() also fails when (int) $date[1] < $this->from.
+// validate() also fails when $this->alpha is false and the color has 4 or 8 digits.
 ```
 
 ```php
-// app/Browser/IsoDate.php
+// app/Browser/Color.php
 public function __construct(private readonly Rule $rule) {}
 
 public function parameters(array $parameters, Field $field): ?array
 {
-    return [(string) $this->rule->from];
+    return $this->rule->alpha ? [] : ['opaque'];
 }
 ```
 
-The check reads the year from `rule.params`, and still starts at year 1.
+The check reads it from `rule.params`.
 
 ```ts
-// resources/js/rules/iso_date.ts
-export const iso_date: RuleValidator = (value, rule) => {
-  const from = Math.max(1, Number(rule.params[0] ?? 1))
-  // The rest as above, ending with
-  return year >= from && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day
+// resources/js/rules/color.ts
+export const color: RuleValidator = (value, rule) => {
+  if (typeof value !== 'string') return askServer()
+  const pattern = rule.params[0] === 'opaque'
+    ? /^#(?:[0-9a-f]{3}){1,2}\n?$/i
+    : /^#(?:(?:[0-9a-f]{3}){1,2}|(?:[0-9a-f]{4}){1,2})\n?$/i
+  return pattern.test(value)
 }
 ```
 
@@ -302,9 +316,9 @@ The browser shows the message Laravel would.
   replacer that reads the data breaks the form's browser rules, and the error
   is reported.
 - A rule class's message is the one its PHP half gives, unless `messages()` has
-  one under the class name or a key like `birthday.iso_date`, which wins, as in
+  one under the class name or a key like `background.color`, which wins, as in
   Laravel. If your rule translates its message, like
-  `$fail('validation.iso_date')->translate()`, return `__('validation.iso_date')`.
+  `$fail('validation.color')->translate()`, return `__('validation.color')`.
 - A rule whose message uses `:input` stays on the server, since only the
   request has the value.
 
@@ -330,8 +344,8 @@ Closures always run on the server.
 
 Precognition Plus checks that its own rules answer like Laravel on every
 release it supports. It can't do that for yours, so test both halves with the
-same values, edge cases included. The `iso_date` check above rejects
-`0000-01-01` only because PHP's `checkdate()` does.
+same values, edge cases included. The checks above let `#fff` followed by a
+line break through only because PHP's `$` does.
 
 If the halves disagree, the browser shows the wrong message, or none, while
 someone types. It can't let bad data in, since submitting still runs every rule

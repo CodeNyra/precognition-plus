@@ -579,7 +579,7 @@ describe('other entry points', () => {
 })
 
 describe("the app's own rules", () => {
-  // The browser half of iso_date, from docs/custom-rules.md.
+  // The browser half of an app's own iso_date rule.
   const iso_date: RuleValidator = (value) => {
     const date = typeof value === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null
     if (!date) return false
