@@ -282,7 +282,10 @@ it('leaves a date written any other way to the server', function () {
 // Laravel reads both with Date::parse(), or both with the date_format, so the dates keep their order
 // whatever zone PHP works in and whatever zone the app's date factory reads them in.
 it('compares a date written as YYYY-MM-DD as text, as Laravel does', function (string $zone, ?string $dates, string $day) {
-    date_default_timezone_set($zone);
+    // Some systems keep old names like CET out of their time zone data.
+    if (! @date_default_timezone_set($zone)) {
+        test()->markTestSkipped("This PHP has no {$zone} time zone.");
+    }
     Date::setTestNow('2026-01-15 12:00:00');
 
     match ($dates) {
@@ -314,7 +317,7 @@ it('compares a date written as YYYY-MM-DD as text, as Laravel does', function (s
 })->with([
     // Midnight came twice that night, and Bogota's was the second.
     'Havana, with dates read in Bogota' => ['America/Havana', 'bogota', '2024-11-03'],
-    'Havana, the night midnight comes twice' => ['America/Havana', null, '2026-11-01'],
+    'Havana, the night midnight comes twice' => ['America/Havana', null, '2025-11-02'],
     'Havana, the night midnight is skipped' => ['America/Havana', null, '2026-03-08'],
     // Carbon builds CET from its name as a fixed offset that knows no summer time.
     'CET in summer' => ['CET', null, '2026-07-13'],
@@ -422,9 +425,10 @@ it('leaves date comparisons to the server when the clocks change around midnight
         date_default_timezone_set(config('app.timezone'));
     }
 })->with([
-    // 23:50 on 31 October. The hour from midnight comes twice that night, and PHP's midnight is the second.
-    'Havana, the night the clocks go back' => ['America/Havana', '2026-11-01 03:50:00', 0],
-    'Havana, the night before' => ['America/Havana', '2026-10-31 03:50:00', 540],
+    // 23:50 on 1 November 2025. The hour from midnight came twice that night, and PHP's midnight is the
+    // second. Cuba kept summer time through November 2026, so that year's dates don't show it.
+    'Havana, the night the clocks go back' => ['America/Havana', '2025-11-02 03:50:00', 0],
+    'Havana, the night before' => ['America/Havana', '2025-11-01 03:50:00', 540],
     // 23:30 on 27 March. The same time on the 28th is skipped, so PHP's next day is the 29th.
     'Nuuk, the eve of the clocks going forward' => ['America/Nuuk', '2026-03-28 01:30:00', 0],
     'Nuuk, the night before' => ['America/Nuuk', '2026-03-27 01:30:00', 1740],
