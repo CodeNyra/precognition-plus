@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (2026-12-08)
 
 Many more regex rules run in the browser, including Unicode ones like a full
 name pattern with `\p{L}` and `\p{M}`, and so do `boolean:strict`, `date` and
