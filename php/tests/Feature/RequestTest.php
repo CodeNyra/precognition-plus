@@ -73,7 +73,7 @@ $precognitive = fn (string $only, bool $askForRules = true) => array_filter([
     'Accept' => 'application/json',
     'Precognition' => 'true',
     'Precognition-Validate-Only' => $only,
-    'Precognition-Rules' => $askForRules ? 'true' : null,
+    'Precognition-Rules' => $askForRules ? '2' : null,
 ]);
 
 it('returns the rules with a 200 when the first request passes', function () use ($precognitive) {
@@ -81,11 +81,22 @@ it('returns the rules with a 200 when the first request passes', function () use
         ->assertOk()
         ->assertHeader('Precognition', 'true')
         ->assertHeader('Precognition-Success', 'true')
+        ->assertHeader('Precognition-Rules', '2')
         ->assertHeader('Content-Type', 'application/json')
         ->assertJsonPath('rules.email.server', true);
 
     expect($response->json('rules'))->toHaveKeys(['name', 'email', 'password'])
         ->and($response->getContent())->not->toContain('unique')
+        ->and(UserController::$ran)->toBeFalse();
+});
+
+it('returns only the rules when asked to validate nothing', function () use ($precognitive) {
+    $response = $this->post('/users', [], [...$precognitive('name'), 'Precognition-Validate-Only' => ''])
+        ->assertOk()
+        ->assertHeader('Precognition-Success', 'true');
+
+    expect($response->json())->toHaveKeys(['rules.name', 'rules.email'])
+        ->and($response->json('errors'))->toBeNull()
         ->and(UserController::$ran)->toBeFalse();
 });
 
@@ -108,8 +119,14 @@ it('only sends rules when asked', function () use ($precognitive) {
         ->assertNoContent();
 });
 
+it('sends no rules to a browser package that asks for another format, like 0.3.1', function () use ($precognitive) {
+    $this->put('/users/7', ['name' => 'Taylor'], [...$precognitive('name'), 'Precognition-Rules' => 'true'])
+        ->assertNoContent()
+        ->assertHeaderMissing('Precognition-Rules');
+});
+
 it('never sends rules for a real submit', function () {
-    $this->put('/users/7', ['name' => 'Taylor'], ['Precognition-Rules' => 'true'])->assertOk()->assertContent('updated');
+    $this->put('/users/7', ['name' => 'Taylor'], ['Precognition-Rules' => '2'])->assertOk()->assertContent('updated');
 
     expect(UserController::$ran)->toBeTrue();
 });
@@ -140,6 +157,21 @@ it('covers nested fields, and #[ServerOnly] on a parent class', function () {
         ->and($schema['payments']['rules'][0]['rule'])->toBe('max');
 });
 
+it('moves the date comparisons of a #[ServerOnly] field to the server without reusing its answers', function () {
+    $form = (new #[ServerOnly('born')] class extends FormRequest
+    {
+        public function rules(): array
+        {
+            return ['born' => 'required|before:2008-12-02', 'name' => 'required'];
+        }
+    })->setContainer(app());
+    $schema = PrecognitionPlus::schema($form);
+
+    expect($schema['born'])->toMatchArray(['rules' => [], 'server' => true, 'fresh' => true])
+        ->and($schema['born'])->not->toHaveKey('expires')
+        ->and($schema['name'])->not->toHaveKey('fresh');
+});
+
 it('reads #[ServerOnly] from traits, arrays, repeats and wildcards', function () {
     $private = fn (FormRequest $form) => array_keys(array_filter(
         PrecognitionPlus::schema($form->setContainer(app())) ?? [],
@@ -157,7 +189,7 @@ it('reads #[ServerOnly] from traits, arrays, repeats and wildcards', function ()
 });
 
 it('never sends rules for a real submit, even an empty 204', function () {
-    $this->post('/quiet', ['coupon' => 'ACME-10'], ['Accept' => 'application/json', 'Precognition-Rules' => 'true'])
+    $this->post('/quiet', ['coupon' => 'ACME-10'], ['Accept' => 'application/json', 'Precognition-Rules' => '2'])
         ->assertNoContent();
 });
 
@@ -465,7 +497,10 @@ it('leaves streamed responses alone', function () use ($attach) {
 it('leaves a response alone when the app already sent a rules key', function () use ($attach) {
     $body = '{"errors":{"name":["Missing."]},"rules":"the app\'s"}';
 
-    expect($attach(response($body, 422, ['Content-Type' => 'application/json']))->getContent())->toBe($body);
+    $response = $attach(response($body, 422, ['Content-Type' => 'application/json']));
+
+    expect($response->getContent())->toBe($body)
+        ->and($response->headers->has('Precognition-Rules'))->toBeFalse();
 });
 
 it('adds the rules header to Vary and only trusts the media type for JSON', function () use ($attach) {

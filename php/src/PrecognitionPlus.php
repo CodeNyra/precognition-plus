@@ -18,6 +18,9 @@ class PrecognitionPlus
 {
     public const HEADER = 'Precognition-Rules';
 
+    /** The format of the rules. A browser package that asks for another one gets none and works as plain Precognition. */
+    public const VERSION = '2';
+
     /** Caps for rules built from the input. A form over either one gets no rules. */
     public const MAX_FIELDS = 500;
 
@@ -28,7 +31,7 @@ class PrecognitionPlus
 
     public static function capture(FormRequest $form, Request $request): void
     {
-        if ($request->headers->get(static::HEADER) === 'true' && ! $request->attributes->has(static::HEADER)) {
+        if ($request->headers->get(static::HEADER) === static::VERSION && ! $request->attributes->has(static::HEADER)) {
             $request->attributes->set(static::HEADER, $form);
         }
     }
@@ -89,6 +92,8 @@ class PrecognitionPlus
         $response->headers->remove('Content-Length');
         $response->headers->remove('ETag');
         $response->setVary(static::HEADER, false);
+        // The browser only reads rules from a response with this header, so an app's own rules key stays the app's.
+        $response->headers->set(static::HEADER, static::VERSION);
         $response->setContent(substr($body, 0, -1).(get_object_vars($object) === [] ? '' : ',').'"rules":'.$rules.'}');
     }
 
@@ -127,10 +132,21 @@ class PrecognitionPlus
      */
     protected static function serverOnly(FormRequest $form): array
     {
+        return self::named($form, ServerOnly::class);
+    }
+
+    /**
+     * The fields an attribute like #[BrowserCache] names on the form's class, its parents and their traits.
+     *
+     * @param  class-string<ServerOnly|BrowserCache>  $name
+     * @return list<string>
+     */
+    private static function named(FormRequest $form, string $name): array
+    {
         $fields = [];
 
         foreach ([$form, ...class_parents($form), ...class_uses_recursive($form)] as $class) {
-            foreach ((new ReflectionClass($class))->getAttributes(ServerOnly::class) as $attribute) {
+            foreach ((new ReflectionClass($class))->getAttributes($name) as $attribute) {
                 array_push($fields, ...$attribute->newInstance()->fields);
             }
         }
@@ -163,14 +179,7 @@ class PrecognitionPlus
                 Factory::class,
             )();
             $builder = new SchemaBuilder(app('translator'), $changed, config('precognition-plus.rules', []), app('validator'));
-            $schema = $builder->build($rules, $messages, $attributes);
-            $private = static::serverOnly($form);
-
-            foreach ($schema as $attribute => $field) {
-                if (array_filter($private, fn (string $name) => Str::is([$name, "{$name}.*"], $attribute)) !== []) {
-                    $schema[$attribute] = ['rules' => [], 'server' => true] + $field;
-                }
-            }
+            $schema = $builder->build($rules, $messages, $attributes, static::serverOnly($form), self::named($form, BrowserCache::class));
 
             // A field that isn't valid UTF-8 can't be JSON encoded, so leave it to the server.
             return array_filter($schema, fn (array $field, string|int $attribute) => json_encode([$attribute => $field]) !== false, ARRAY_FILTER_USE_BOTH);

@@ -30,9 +30,20 @@ class BrowserRule
         return null;
     }
 
-    /** For a rule class, the message it fails with, as it passes it to $fail(). A named rule gets Laravel's. */
-    public function message(): ?string
+    /**
+     * For a rule class, the messages it fails with, as it passes them to $fail(). The browser shows
+     * the first, or the one its check returns the key of. A named rule gets Laravel's.
+     *
+     * @return array<string|int, string>|null
+     */
+    public function messages(): ?array
     {
         return null;
+    }
+
+    /** Whether the browser check handles empty values, for a rule Laravel also runs on empty fields. */
+    public function runsOnEmpty(): bool
+    {
+        return false;
     }
 }

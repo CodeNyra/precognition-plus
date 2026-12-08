@@ -16,9 +16,9 @@ final class IsoDate extends BrowserRule
         return 'iso_date';
     }
 
-    public function message(): ?string
+    public function messages(): ?array
     {
-        return Rule::MESSAGE;
+        return [Rule::MESSAGE];
     }
 
     public function parameters(array $parameters, Field $field): ?array

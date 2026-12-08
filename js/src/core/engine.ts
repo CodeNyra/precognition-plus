@@ -19,14 +19,27 @@ const MAX_TEXT = 100_000
 // PHP's default post_max_size. PHP drops bodies bigger than this.
 const MAX_BODY = 8 * 1024 * 1024
 
+// PHP reads JSON 511 levels deep, and drops a body that goes deeper.
+const MAX_DEPTH = 511
+
+const deeperThan = (value: unknown, levels: number): boolean =>
+  typeof value === 'object' && value !== null && (levels === 0 || Object.values(value).some((item) => deeperThan(item, levels - 1)))
+
 type Received = { data: Data; query: boolean }
 
-// The data as it arrives over JSON. A file, a BigInt or a body over 8 MB gives null, for the server.
+// The data as it arrives over JSON. A file, a BigInt, a body over 8 MB or nested too deep, or half
+// an emoji (a lone surrogate, which makes PHP drop the whole body) gives null, for the server.
 export function received(data: Data, query = false): Received | null {
   try {
     if (hasFile(data)) return null
-    const json = JSON.stringify(data)
-    return json.length * 3 > MAX_BODY ? null : { data: JSON.parse(json) as Data, query }
+    let lone = false
+    const json = JSON.stringify(data, (key, value: unknown) => {
+      if (/\p{Cs}/u.test(key) || (typeof value === 'string' && /\p{Cs}/u.test(value))) lone = true
+      return value
+    })
+    if (lone || json.length * 3 > MAX_BODY) return null
+    const parsed = JSON.parse(json) as Data
+    return deeperThan(parsed, MAX_DEPTH) ? null : { data: parsed, query }
   } catch {
     return null
   }
@@ -61,9 +74,10 @@ export function checkField(
 
   const value = normalize(raw, attribute)
 
-  // With sometimes, Laravel skips a field that isn't in the data.
-  if (value === undefined && field.sometimes) {
-    return { message: null, server: false }
+  // With sometimes, Laravel skips a field that isn't in the data. Older versions, 13.40 among
+  // them, also skip a nested field that holds the text __missing__.
+  if (field.sometimes && (value === undefined || (value === '__missing__' && attribute.includes('.')))) {
+    return value === undefined ? { message: null, server: false } : toServer
   }
 
   // For a missing value, null in a nullable field, or blank text, Laravel only runs the implicit rules.
@@ -80,26 +94,29 @@ export function checkField(
 
   // Laravel reports the first rule that fails, so one rule we can't run sends the whole field to the server.
   for (const rule of field.rules) {
-    if (optional && !IMPLICIT.has(rule.rule)) continue
+    if (optional && !IMPLICIT.has(rule.rule) && !rule.implicit) continue
 
     const validator = hasOwn(validators, rule.rule) ? validators[rule.rule] : undefined
     if (!validator) return toServer
 
-    let passes: boolean
+    let result: boolean | string
     try {
-      passes = validator(value, rule, context)
+      result = validator(value, rule, context)
     } catch {
       return toServer
     }
 
-    if (!passes) {
+    if (result !== true) {
+      const message = result === false ? rule.message : rule.messages && hasOwn(rule.messages, result) ? rule.messages[result] : undefined
+      if (typeof message !== 'string') return toServer
+
       // Laravel keeps running the later rules, which can throw on an array or an object, and server
       // rules can throw on a number or a boolean. Leave those to the server.
       const later = field.server || field.rules.indexOf(rule) < field.rules.length - 1
       if (later && typeof value === 'object' && value !== null) return toServer
       if (field.server && value !== undefined && value !== null && typeof value !== 'string') return toServer
 
-      return { message: rule.message, server: field.server }
+      return { message, server: field.server }
     }
   }
 

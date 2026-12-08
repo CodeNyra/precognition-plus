@@ -2,6 +2,7 @@
 
 namespace CodeNyra\PrecognitionPlus\Schema;
 
+use CodeNyra\PrecognitionPlus\Support\Dates;
 use Illuminate\Support\Str;
 
 /** @internal */
@@ -21,20 +22,31 @@ final class Dependencies
         'Different', 'ExcludeWithout',
     ];
 
+    public const DATE_COMPARISONS = ['After', 'AfterOrEqual', 'Before', 'BeforeOrEqual', 'DateEquals'];
+
     /**
-     * The other fields a rule reads. The browser asks the server again when one of them changes.
+     * The other fields a rule reads, which make the browser ask the server every time. A path like
+     * items.*.sku is cut to items, which keeps the list short.
      *
+     * @param  list<string>  $fields  The fields the form has rules for.
      * @return list<string>
      */
-    public static function of(string $name, array $parameters, string $attribute): array
+    public static function of(string $name, array $parameters, string $attribute, array $fields = []): array
     {
         // confirmed reads <field>_confirmation, unless it names another field.
         if ($name === 'Confirmed') {
-            return [(string) ($parameters[0] ?? "{$attribute}_confirmation")];
+            return [Str::before((string) ($parameters[0] ?? "{$attribute}_confirmation"), '.*')];
         }
 
         if (in_array($name, self::EVERY_PARAMETER_IS_A_FIELD, true)) {
-            return array_map('strval', $parameters);
+            return array_map(fn (mixed $path) => Str::before((string) $path, '.*'), $parameters);
+        }
+
+        // Laravel reads a parameter that isn't a date as a field.
+        if (in_array($name, self::DATE_COMPARISONS, true)) {
+            $field = (string) ($parameters[0] ?? '');
+
+            return $field === '' || Dates::parse($field) !== null ? [] : [Str::before($field, '.*')];
         }
 
         // unique reads the id to ignore from another field when that's written in brackets, like [id].
@@ -48,7 +60,9 @@ final class Dependencies
             return [];
         }
 
-        if (in_array($name, ['Gt', 'Gte', 'Lt', 'Lte'], true) && is_numeric($field)) {
+        // gt, gte, lt and lte look for a field even when the parameter is a number. A number is a
+        // server rule's parameter, so it's only listed when the form has a field of that name.
+        if (is_numeric($field) && in_array($name, ['Gt', 'Gte', 'Lt', 'Lte'], true) && ! in_array($field, $fields, true)) {
             return [];
         }
 

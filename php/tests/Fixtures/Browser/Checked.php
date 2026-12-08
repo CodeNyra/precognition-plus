@@ -16,9 +16,14 @@ final class Checked extends BrowserRule
         return $this->rule->name;
     }
 
-    public function message(): ?string
+    public function messages(): ?array
     {
-        return $this->rule->message;
+        return $this->rule->messages ?? ($this->rule->message === null ? null : [$this->rule->message]);
+    }
+
+    public function runsOnEmpty(): bool
+    {
+        return $this->rule->runsOnEmpty;
     }
 
     public function parameters(array $parameters, Field $field): ?array

@@ -17,6 +17,9 @@ final class MessageResolver extends Validator
     /** @var list<string> The app's extensions from Validator::extendDependent(), which read other fields. */
     private array $dependentExtensionNames = [];
 
+    /** @var list<string> */
+    private array $extensionNames = [];
+
     public function __construct(Translator $translator, array $messages = [], array $attributes = [], ?Factory $factory = null)
     {
         parent::__construct($translator, [], [], $messages, $attributes);
@@ -74,6 +77,11 @@ final class MessageResolver extends Validator
         return in_array($rule, $this->dependentExtensionNames, true);
     }
 
+    public function isExtension(string $rule): bool
+    {
+        return in_array($rule, $this->extensionNames, true);
+    }
+
     public function sizeType(string $attribute): string
     {
         return $this->getAttributeType($attribute);
@@ -83,6 +91,15 @@ final class MessageResolver extends Validator
     protected function replaceInputPlaceholder($message, $attribute)
     {
         return $message;
+    }
+
+    /**
+     * Laravel looks every value of in and not_in up in the translator, which keeps each miss, even
+     * when the message has no :values to fill.
+     */
+    protected function replaceIn($message, $attribute, $rule, $parameters)
+    {
+        return stripos($message, ':values') === false ? $message : parent::replaceIn($message, $attribute, $rule, $parameters);
     }
 
     /** Null for a message that shows the value, so its rule stays on the server. */
@@ -99,8 +116,8 @@ final class MessageResolver extends Validator
     /** Takes the app's extensions, replacers and fallback messages from the factory, as Factory::resolve() does. */
     private function extendLike(Factory $factory): void
     {
-        [$implicit, $dependent, $replacers, $fallback, $container] = Closure::bind(
-            fn () => [$this->implicitExtensions, $this->dependentExtensions, $this->replacers, $this->fallbackMessages, $this->container],
+        [$extensions, $implicit, $dependent, $replacers, $fallback, $container] = Closure::bind(
+            fn () => [$this->extensions, $this->implicitExtensions, $this->dependentExtensions, $this->replacers, $this->fallbackMessages, $this->container],
             $factory,
             Factory::class,
         )();
@@ -110,6 +127,7 @@ final class MessageResolver extends Validator
         $this->addReplacers($replacers);
         $this->setFallbackMessages($fallback);
         $this->dependentExtensionNames = array_map(Str::studly(...), array_keys($dependent));
+        $this->extensionNames = array_map(Str::studly(...), array_keys([...$extensions, ...$implicit, ...$dependent]));
 
         if ($container !== null) {
             $this->setContainer($container);

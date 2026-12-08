@@ -1,7 +1,9 @@
 <?php
 
+use CodeNyra\PrecognitionPlus\BrowserCache;
 use CodeNyra\PrecognitionPlus\BrowserRule;
 use CodeNyra\PrecognitionPlus\PrecognitionPlus;
+use CodeNyra\PrecognitionPlus\ServerOnly;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\Browser\Checked as CheckedBrowser;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\Browser\DateFormat;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\Browser\IsoDate as IsoDateBrowser;
@@ -164,13 +166,6 @@ it("leaves the rules the browser can't follow to the server", function () {
             return 'Wrong.';
         }
     };
-    $readsData = new class extends Checked implements DataAwareRule
-    {
-        public function setData(array $data): static
-        {
-            return $this;
-        }
-    };
     $readsValidator = new class extends Checked implements ValidatorAwareRule
     {
         public function setValidator(Illuminate\Validation\Validator $validator): static
@@ -185,7 +180,6 @@ it("leaves the rules the browser can't follow to the server", function () {
         'same_day' => BrowserRule::class,
         $implicit::class => CheckedBrowser::class,
         $implicitRule::class => CheckedBrowser::class,
-        $readsData::class => CheckedBrowser::class,
         $readsValidator::class => CheckedBrowser::class,
     ]);
 
@@ -196,7 +190,6 @@ it("leaves the rules the browser can't follow to the server", function () {
         'dependent_extension' => 'same_day:other',
         'implicit' => $implicit,
         'implicit_rule' => $implicitRule,
-        'reads_data' => $readsData,
         'reads_validator' => $readsValidator,
         'unnamed' => new Checked(name: null),
         'no_message' => new Checked(message: null),
@@ -211,6 +204,106 @@ it("leaves the rules the browser can't follow to the server", function () {
         expect(array_column($schema[$field]['rules'], 'rule'))->toBe(['required'], $field)
             ->and($schema[$field]['server'])->toBeTrue();
     }
+});
+
+it('sends a rule class that reads other fields from the data, whose browser half reads them with context.other()', function () {
+    $readsData = new class extends Checked implements DataAwareRule
+    {
+        public function setData(array $data): static
+        {
+            return $this;
+        }
+    };
+    listAppRules([$readsData::class => CheckedBrowser::class]);
+
+    $schema = appRulesFor(['state' => ['required', $readsData]]);
+
+    expect($schema['state']['rules'][1])->toBe(['rule' => 'checked', 'params' => [], 'message' => 'The state field is wrong.'])
+        ->and($schema['state']['server'])->toBeFalse()
+        ->and($schema['state']['fresh'])->toBeTrue();
+});
+
+it('sends a rule Laravel runs on empty fields when its PHP half says the check handles them', function () {
+    $implicit = new class(runsOnEmpty: true) extends Checked
+    {
+        public $implicit = true;
+    };
+    $runsOnEmpty = new class extends BrowserRule
+    {
+        public function runsOnEmpty(): bool
+        {
+            return true;
+        }
+    };
+    Validator::extendImplicit('present_day', fn () => true);
+    listAppRules([$implicit::class => CheckedBrowser::class, 'present_day' => $runsOnEmpty::class]);
+
+    $schema = appRulesFor(['implicit' => [$implicit], 'extension' => ['present_day'], 'plain' => [new Checked(runsOnEmpty: true)]]);
+
+    expect($schema['implicit']['rules'])->toBe([['rule' => 'checked', 'params' => [], 'message' => 'The implicit field is wrong.', 'implicit' => true]])
+        ->and($schema['extension']['rules'][0])->toMatchArray(['rule' => 'present_day', 'implicit' => true])
+        ->and($schema['plain']['rules'][0])->not->toHaveKey('implicit');
+});
+
+it('sends every message of a rule class that has more than one', function () {
+    $rule = new Checked(messages: ['length' => 'The :attribute must be 3 to 20 characters.', 'format' => 'The :attribute may only hold letters.']);
+
+    expect(appRulesFor(['name' => [$rule]])['name']['rules'][0])->toBe([
+        'rule' => 'checked',
+        'params' => [],
+        'message' => 'The name must be 3 to 20 characters.',
+        'messages' => ['length' => 'The name must be 3 to 20 characters.', 'format' => 'The name may only hold letters.'],
+    ]);
+
+    // Like Laravel, a message in messages() for the class replaces them all.
+    expect(appRulesFor(['name' => [$rule]], ['name.'.Checked::class => 'Pick another :attribute.'])['name']['rules'][0]['messages'])
+        ->toBe(['length' => 'Pick another name.', 'format' => 'Pick another name.']);
+
+    foreach ([[], ['Fine.', 'Shows :input.'], ['Fine.', 5]] as $messages) {
+        expect(appRulesFor(['name' => [new Checked(messages: $messages)]])['name']['server'])->toBeTrue();
+    }
+});
+
+it('keeps the answers of listed rules for the fields #[BrowserCache] names, and of the fields nested under them', function () {
+    $form = (new #[BrowserCache('zip')] #[BrowserCache(['day', 'address'])] class extends FormRequest
+    {
+        public function rules(): array
+        {
+            return [
+                'zip' => ['required', new Checked],
+                'day' => 'required|iso_date',
+                'address.city' => ['required', fn (string $attribute, mixed $value, Closure $fail) => null],
+                'name' => ['required', new Checked],
+                'born' => 'required|iso_date',
+            ];
+        }
+    })->setContainer(app());
+    $schema = PrecognitionPlus::schema($form);
+
+    foreach (['zip', 'day', 'address.city'] as $field) {
+        expect($schema[$field], $field)->not->toHaveKey('fresh');
+    }
+
+    // A value the browser half leaves to the server gets an answer from app code, which might read anything.
+    expect($schema['name']['rules'][1]['rule'])->toBe('checked')
+        ->and($schema['name']['fresh'])->toBeTrue()
+        ->and($schema['born']['rules'][1]['rule'])->toBe('iso_date')
+        ->and($schema['born']['fresh'])->toBeTrue();
+});
+
+it("asks the server every time about a #[ServerOnly] field with a listed rule, as when it isn't listed", function () {
+    $form = (new #[ServerOnly(['code', 'day'])] class extends FormRequest
+    {
+        public function rules(): array
+        {
+            return ['code' => ['required', new Checked], 'day' => 'required|iso_date', 'name' => ['required', new Checked]];
+        }
+    })->setContainer(app());
+    $schema = PrecognitionPlus::schema($form);
+
+    expect($schema['code'])->toMatchArray(['rules' => [], 'server' => true, 'fresh' => true])
+        ->and($schema['day'])->toMatchArray(['rules' => [], 'server' => true, 'fresh' => true])
+        ->and($schema['name']['rules'][1]['rule'])->toBe('checked');
 });
 
 it("reports a listed entry that isn't a BrowserRule class, and leaves the form to plain Precognition", function () {

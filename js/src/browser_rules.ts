@@ -1,12 +1,19 @@
 import { askServer } from './core/rule_helpers'
 import type { RuleValidator, RuleValidators } from './core/types'
 import { accepted } from './rules/accepted'
+import { after } from './rules/after'
+import { after_or_equal } from './rules/after_or_equal'
 import { alpha } from './rules/alpha'
 import { alpha_dash } from './rules/alpha_dash'
 import { alpha_num } from './rules/alpha_num'
+import { before } from './rules/before'
+import { before_or_equal } from './rules/before_or_equal'
 import { between } from './rules/between'
 import { boolean } from './rules/boolean'
 import { confirmed } from './rules/confirmed'
+import { date } from './rules/date'
+import { date_equals } from './rules/date_equals'
+import { date_format } from './rules/date_format'
 import { decimal } from './rules/decimal'
 import { declined } from './rules/declined'
 import { digits } from './rules/digits'
@@ -38,12 +45,19 @@ import { uuid } from './rules/uuid'
 // The browser's checks by Laravel rule name. Keep in sync with php/src/BrowserRules.php.
 export const browserRules: RuleValidators = {
   accepted,
+  after,
+  after_or_equal,
   alpha,
   alpha_dash,
   alpha_num,
+  before,
+  before_or_equal,
   between,
   boolean,
   confirmed,
+  date,
+  date_equals,
+  date_format,
   decimal,
   declined,
   digits,
@@ -80,8 +94,8 @@ export function withAppRules(rules: RuleValidators = {}): RuleValidators {
   const wrapped = Object.entries(rules).map(([name, check]): [string, RuleValidator] => [
     name,
     (value, rule, context) => {
-      const passes: unknown = check(value, { ...rule, params: [...rule.params] }, context)
-      return typeof passes === 'boolean' ? passes : askServer()
+      const result: unknown = check(value, { ...rule, params: [...rule.params] }, context)
+      return typeof result === 'boolean' || typeof result === 'string' ? result : askServer()
     },
   ])
 

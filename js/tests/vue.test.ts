@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { Form, useForm } from '@inertiajs/vue3'
-import { client } from 'laravel-precognition'
+import { client, HttpCancelledError, HttpResponseError } from 'laravel-precognition'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick } from 'vue'
-import { type RuleValidator, setupPrecognitionPlus } from '../src'
+import { forgetPrecognitionPlus, type RuleValidator, setupPrecognitionPlus } from '../src'
 import { field, schema } from './fixtures'
 import { fakeServer, navigate } from './setup'
 
@@ -48,6 +48,16 @@ describe('stock Inertia useForm(method, url, data)', () => {
     expect(server.requests).toHaveLength(1)
   })
 
+  it('fetches the rules with a request that validates nothing', async () => {
+    await client.post('/users', blank(), { validate: [] })
+    const form = precognitive()
+    form.name = 'Taylor'
+    form.validate('name')
+    await vi.waitFor(() => expect(form.valid('name')).toBe(true))
+
+    expect(server.requests).toEqual([{ method: 'post', url: '/users', only: '', rules: true }])
+  })
+
   it('clears earlier errors when the first request passes', async () => {
     const form = precognitive()
     form.setError('name', 'Left over from a failed submit.')
@@ -57,6 +67,28 @@ describe('stock Inertia useForm(method, url, data)', () => {
 
     expect(form.valid('name')).toBe(true)
     expect(server.requests).toEqual([{ method: 'post', url: '/users', only: 'name', rules: true }])
+  })
+
+  it("clears earlier errors and works as plain Precognition when it can't read the rules header, like on another origin", async () => {
+    const asked: unknown[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        asked.push(config.headers?.['Precognition-Rules'])
+        // The origin exposes Precognition-Success, which plain Precognition needs, but not Precognition-Rules.
+        const headers = { precognition: 'true', 'precognition-success': 'true' }
+        return config.headers?.['Precognition-Rules'] === '2' ? { status: 200, data: { rules: schema }, headers } : { status: 204, data: '', headers }
+      },
+    })
+    const form = precognitive()
+    form.setError('name', 'Left over from a failed submit.')
+    form.name = 'Taylor'
+    form.validate('name')
+    await vi.waitFor(() => expect(form.errors).toEqual({}))
+    form.name = 'Otwell'
+    form.validate('name')
+    await vi.waitFor(() => expect(asked).toHaveLength(2))
+
+    expect(asked).toEqual(['2', undefined])
   })
 
   it('picks up the rules from a failing first request', async () => {
@@ -127,12 +159,35 @@ describe('stock Inertia useForm(method, url, data)', () => {
     expect(server.requests).toEqual([])
   })
 
-  it('sends fields without browser rules to the server', async () => {
+  it('sends fields without browser rules to the server, with every touched field, since their rules may read any of them', async () => {
     const form = precognitive()
     await learnRules(form)
     form.items = [{ sku: 'abc' }]
     form.validate('items.0.sku')
-    await vi.waitFor(() => expect(server.requests).toEqual([{ method: 'post', url: '/users', only: 'items.0.sku' }]))
+    await vi.waitFor(() => expect(server.requests).toEqual([{ method: 'post', url: '/users', only: 'items.0.sku,age' }]))
+  })
+
+  it('treats an empty list of rules as no rules, so a field named length is asked about every time', async () => {
+    // PHP writes an empty array as [], which has a length of its own.
+    server = fakeServer({ 'post /boxes': [] as never })
+    server.failWith({ length: ['The length field is required.'] })
+    const check = (sized: boolean) => client.post('/boxes', { sized, length: null }, { validate: ['length'] }).catch(() => null)
+    await check(true)
+    server.failWith({})
+    await check(false)
+
+    expect(server.requests.map((request) => request.only)).toEqual(['length', 'length'])
+  })
+
+  // A set of rules with the keys 0, 1 and so on has no keys left in PHP's JSON either.
+  it('reads rules that PHP wrote as a list, as for fields named 0 and 1', async () => {
+    server = fakeServer({ 'post /rows': [field([['required']]), field([['required']])] as never })
+    const check = (first: string) =>
+      client.post('/rows', { 0: first, 1: 'b' }, { validate: ['0'] }).catch((error: HttpResponseError) => error.response.data.errors)
+    await check('a')
+
+    expect(await check('')).toEqual({ 0: ['required failed'] })
+    expect(server.requests).toHaveLength(1)
   })
 
   it('asks the server every time about fields missing from the rules', async () => {
@@ -146,23 +201,287 @@ describe('stock Inertia useForm(method, url, data)', () => {
     ])
   })
 
-  it('asks the server again when a field its rules depend on changes', async () => {
-    server = fakeServer({
-      'post /accounts': {
-        type: field([['in', ['personal', 'business']]]),
-        company: field([], { server: true, depends: ['type'] }),
+  // Laravel drops the rules of the fields it isn't sent, and required_unless:is_private,true reads
+  // whether is_private has the boolean rule, so such a field's answer is left to plain Precognition.
+  describe('a field whose rules read another field', () => {
+    const rules = {
+      is_private: field([['boolean']]),
+      vat: field([], { server: true, depends: ['is_private'] }),
+      name: field([['required']]),
+    }
+    const check = (data: Record<string, unknown>, validate: string[], shown: unknown[] = []) =>
+      client.post('/accounts', data, { validate, onValidationError: (response) => void shown.push(response.data.errors) })
+
+    it('sends the whole check to the server every time, with every touched field, as plain Precognition', async () => {
+      server = fakeServer({ 'post /accounts': rules })
+      const data = { is_private: '1', vat: '', name: 'Ana' }
+      await check(data, ['name'])
+      await check(data, ['name', 'vat'])
+      await check(data, ['name', 'vat'])
+      await check(data, ['name', 'vat', 'is_private'])
+
+      expect(server.requests).toEqual([
+        { method: 'post', url: '/accounts', only: 'name', rules: true },
+        { method: 'post', url: '/accounts', only: 'name,vat' },
+        { method: 'post', url: '/accounts', only: 'name,vat' },
+        { method: 'post', url: '/accounts', only: 'name,vat,is_private' },
+      ])
+    })
+
+    it("shows the server's answer for every touched field then, a field that fails here included", async () => {
+      server = fakeServer({ 'post /accounts': rules })
+      const shown: unknown[] = []
+      await check({ is_private: '1', vat: '', name: 'Ana' }, ['name'])
+      server.failWith({ name: ['The name field is required.'], vat: ['The vat field is required.'] })
+      await check({ is_private: '1', vat: '', name: '' }, ['name', 'vat'], shown)
+
+      expect(server.requests.map((request) => request.only)).toEqual(['name', 'name,vat'])
+      expect(shown).toEqual([{ name: ['The name field is required.'], vat: ['The vat field is required.'] }])
+    })
+
+    it("doesn't remember its answer when it's the only field sent", async () => {
+      server = fakeServer({ 'post /accounts': rules })
+      const data = { is_private: '1', vat: 'DE1', name: 'Ana' }
+      await check(data, ['vat'])
+      await check(data, ['vat'])
+
+      expect(server.requests.map((request) => request.only)).toEqual(['vat', 'vat'])
+    })
+
+    it("sends the whole check while a name with a * is touched, and doesn't reuse an older answer after", async () => {
+      server = fakeServer({ 'post /accounts': { 'prefs.x': field([['boolean']]), vat: field([], { server: true }) } })
+      const shown: unknown[] = []
+      const data = { prefs: { x: '1' }, vat: 'DE1' }
+      await check(data, ['vat'], shown)
+      server.failWith({ vat: ['The vat has already been taken.'] })
+      await check(data, ['vat', 'prefs.*'], shown)
+      await check(data, ['vat'], shown)
+      await check(data, ['vat'], shown)
+
+      expect(server.requests.map((request) => request.only)).toEqual(['vat', 'vat,prefs.*', 'vat'])
+      expect(shown).toEqual(Array(3).fill({ vat: ['The vat has already been taken.'] }))
+    })
+
+    it("doesn't reuse an older answer after a check without a list of fields, or with only a * name", async () => {
+      server = fakeServer({ 'post /accounts': { 'prefs.x': field([['boolean']]), vat: field([], { server: true }) } })
+      const shown: unknown[] = []
+      const data = { prefs: { x: '1' }, vat: 'DE1' }
+      await check(data, ['vat'], shown)
+      server.failWith({ vat: ['The vat has already been taken.'] })
+      await client.post('/accounts', data).catch(() => null)
+      await check(data, ['vat'], shown)
+      server.failWith({})
+      await check(data, ['prefs.*'], shown)
+      await check(data, ['vat'], shown)
+
+      expect(server.requests.map((request) => request.only)).toEqual(['vat', undefined, 'vat', 'prefs.*', 'vat'])
+      expect(shown).toEqual([{ vat: ['The vat has already been taken.'] }])
+    })
+
+    it("doesn't remember a form's first answer when it came with a * name touched", async () => {
+      server = fakeServer({ 'post /accounts': { vat: field([], { server: true }) } })
+      const data = { prefs: { x: '1' }, vat: 'DE1' }
+      await check(data, ['vat', 'prefs.*'])
+      await check(data, ['vat'])
+
+      expect(server.requests.map((request) => request.only)).toEqual(['vat,prefs.*', 'vat'])
+    })
+  })
+
+  it("asks the server every time about a fresh field, since its answer can change on its own", async () => {
+    server = fakeServer({ 'post /slots': { slot: field([], { server: true, fresh: true }) } })
+    for (let i = 0; i < 3; i++) await client.post('/slots', { slot: 'a' }, { validate: ['slot'] }).catch(() => null)
+
+    expect(server.requests).toEqual([
+      { method: 'post', url: '/slots', only: 'slot', rules: true },
+      { method: 'post', url: '/slots', only: 'slot' },
+      { method: 'post', url: '/slots', only: 'slot' },
+    ])
+  })
+
+  it('fetches the rules again once a date in them goes stale', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      server = fakeServer({
+        'post /trips': { starts: field([['after', ['2031-02-03']]], { expires: 60 }), note: field([], { server: true }) },
+      })
+      const check = (only: string) => client.post('/trips', { starts: '2031-02-04', note: 'x' }, { validate: [only] }).catch(() => null)
+      await check('starts')
+      await check('starts')
+      await check('note')
+      await check('note')
+      expect(server.requests).toHaveLength(2)
+
+      // Only the wall clock moves, as when a laptop sleeps.
+      vi.setSystemTime(Date.now() + 60_000)
+      await check('note')
+      await check('note')
+
+      expect(server.requests.slice(2)).toEqual([{ method: 'post', url: '/trips', only: 'note', rules: true }])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("doesn't let the late answer of a check with a signal of its own replace a newer one", async () => {
+    const requests: string[] = []
+    let release = () => {}
+    let taken = false
+    client.useHttpClient({
+      request: async (config) => {
+        const asked = config.headers?.['Precognition-Rules'] === '2'
+        const free = !taken
+        requests.push(`${config.headers?.['Precognition-Validate-Only']}${asked ? ' with rules' : ''}`)
+        if (requests.length === 2) await new Promise<void>((resolve) => (release = resolve))
+        const headers = { precognition: 'true', ...(asked ? { 'precognition-rules': '2' } : {}) }
+        if (!free) throw new HttpResponseError({ status: 422, data: { errors: { email: ['The email has already been taken.'] } }, headers })
+        const rules = { email: field([], { server: true }), name: field([['required']]) }
+        return asked ? { status: 200, data: { rules }, headers: { ...headers, 'precognition-success': 'true' } } : { status: 204, data: '', headers: { ...headers, 'precognition-success': 'true' } }
       },
     })
-    const form = useForm('post', '/accounts', { type: 'personal', company: '' }).setValidationTimeout(1)
-    form.company = 'Acme'
-    form.validate('company')
-    await vi.waitFor(() => expect(server.requests).toHaveLength(1))
+    const data = { email: 'a@example.com', name: 'Ana' }
+    const shown: unknown[] = []
+    const check = (config = {}) => client.post('/emails', data, { validate: ['email'], ...config, onValidationError: (response) => void shown.push(response.data.errors) })
+    await client.post('/emails', data, { validate: ['name'] })
+    const late = check({ signal: new AbortController().signal })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    taken = true
+    await check()
+    release()
+    await late
+    await check()
 
-    form.type = 'business'
-    form.validate('type')
-    await vi.waitFor(() => expect(server.requests).toHaveLength(2))
+    expect(requests).toEqual(['name with rules', 'email', 'email'])
+    expect(shown).toEqual(Array(2).fill({ email: ['The email has already been taken.'] }))
+  })
 
-    expect(server.requests[1]).toEqual({ method: 'post', url: '/accounts', only: 'company' })
+  it("doesn't remember an answer that comes after its rules went stale, like one with a signal of its own", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const requests: string[] = []
+      let release = () => {}
+      client.useHttpClient({
+        request: async (config) => {
+          const asked = config.headers?.['Precognition-Rules'] === '2'
+          requests.push(`${config.headers?.['Precognition-Validate-Only']}${asked ? ' with rules' : ''}`)
+          if (requests.length === 2) await new Promise<void>((resolve) => (release = resolve))
+          const headers = { precognition: 'true', 'precognition-success': 'true', 'precognition-rules': '2' }
+          const rules = { starts: field([['after', ['2031-02-03']]], { expires: 60 }), note: field([], { server: true }) }
+          return asked ? { status: 200, data: { rules }, headers } : { status: 204, data: '', headers }
+        },
+      })
+      const data = { starts: '2031-02-04', note: 'x' }
+      await client.post('/trips', data, { validate: ['starts'] })
+      const late = client.post('/trips', data, { validate: ['note'], signal: new AbortController().signal })
+      vi.setSystemTime(Date.now() + 60_000)
+      await client.post('/trips', data, { validate: ['starts'] })
+      release()
+      await late
+      await client.post('/trips', data, { validate: ['note'] })
+
+      expect(requests).toEqual(['starts with rules', 'note', 'starts with rules', 'note'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('fetches the rules with every check while they come already stale, as in the last minute before midnight', async () => {
+    const rules = { 'post /trips': { starts: field([], { server: true, fresh: true, expires: 0 }) } }
+    server = fakeServer(rules)
+    const check = () => client.post('/trips', { starts: '2031-02-04' }, { validate: ['starts'] }).catch(() => null)
+    await check()
+    await check()
+    // The first check after midnight brings the date back.
+    rules['post /trips'] = { starts: field([['after', ['2031-02-03']]], { expires: 60 }) }
+    await check()
+    await check()
+
+    expect(server.requests).toEqual(Array(3).fill({ method: 'post', url: '/trips', only: 'starts', rules: true }))
+  })
+
+  it("doesn't call onSuccess when the server passes but a field failed here", async () => {
+    await client.post('/users', { name: 'Taylor', email: 'a@example.com' }, { validate: ['email'] })
+    const onSuccess = vi.fn()
+    const onValidationError = vi.fn(() => 'handled')
+
+    await client.post('/users', { name: '', email: 'b@example.com' }, { validate: ['name', 'email'], onSuccess, onValidationError })
+
+    expect(server.requests.at(-1)).toEqual({ method: 'post', url: '/users', only: 'email' })
+    expect(onValidationError).toHaveBeenCalledOnce()
+    expect(onSuccess).not.toHaveBeenCalled()
+  })
+
+  it('resolves with what onValidationError returned when the server passes but a field failed here, as after a 422', async () => {
+    await client.post('/users', { name: 'Taylor', email: 'a@example.com' }, { validate: ['email'] })
+    const check = (email: string, onValidationError: () => unknown) =>
+      client.post('/users', { name: '', email }, { validate: ['name', 'email'], onValidationError })
+
+    expect(await check('b@example.com', () => undefined)).toBeUndefined()
+    expect(await check('c@example.com', async () => undefined)).toBeUndefined()
+    expect(await check('d@example.com', () => 'handled')).toBe('handled')
+    expect(server.requests).toHaveLength(4)
+  })
+
+  it("waits for a promise the app's onFinish returns and rejects when it does, as laravel-precognition does", async () => {
+    const order: string[] = []
+    const slow = () => new Promise<void>((resolve) => setTimeout(() => resolve(void order.push('finished')), 5))
+    const check = (email: string, onFinish: () => Promise<void>) =>
+      client.post('/users', { name: 'Ana', email }, { validate: ['name', 'email'], onFinish })
+    await check('a@example.com', slow)
+    order.push('first returned')
+    await check('b@example.com', slow)
+    order.push('second returned')
+
+    expect(order).toEqual(['finished', 'first returned', 'finished', 'second returned'])
+    await expect(check('c@example.com', () => Promise.reject(new Error('The app threw.')))).rejects.toThrow('The app threw.')
+    expect(server.requests.map((request) => request.only)).toEqual(['name,email', 'email', 'email'])
+  })
+
+  // An error bag with the keys 0, 1 and so on has no keys left in PHP's JSON.
+  it('shows and remembers the errors of a 422 that PHP wrote as a list, as for a field named 0', async () => {
+    server = fakeServer({ 'post /rows': { 0: field([], { server: true }), name: field([['required']]) } })
+    server.failWith({ 0: ['Taken.'] })
+    const shown: unknown[] = []
+    const check = (validate: string[]) =>
+      client.post('/rows', { 0: 'a', name: 'Ana' }, { validate, onValidationError: (response) => void shown.push(response.data.errors) })
+    await check(['name'])
+    await check(['name', '0'])
+    await check(['name', '0'])
+
+    expect(shown).toEqual(Array(2).fill({ 0: ['Taken.'] }))
+    expect(server.requests.map((request) => request.only)).toEqual(['name', '0'])
+  })
+
+  it('fetches the rules again and drops remembered answers after forgetPrecognitionPlus()', async () => {
+    const check = () => client.post('/users', { name: 'Taylor', email: 'a@example.com' }, { validate: ['email'] }).catch(() => null)
+    await check()
+    await check()
+    forgetPrecognitionPlus()
+    await check()
+
+    expect(server.requests).toEqual([
+      { method: 'post', url: '/users', only: 'email', rules: true },
+      { method: 'post', url: '/users', only: 'email', rules: true },
+    ])
+  })
+
+  it("doesn't remember an answer that arrives after forgetPrecognitionPlus()", async () => {
+    server = fakeServer({ 'post /bio': { bio: field([], { server: true }), title: field([], { server: true }) } })
+    const check = (bio: string, validate: string) => client.post('/bio', { bio, title: 'x' }, { validate: [validate] }).catch(() => null)
+    await check('a', 'bio')
+    const late = check('b', 'bio')
+    forgetPrecognitionPlus()
+    await late
+    // Fetch the rules again through title, so bio's next check would reuse a kept answer.
+    await check('b', 'title')
+    await check('b', 'bio')
+
+    expect(server.requests).toEqual([
+      { method: 'post', url: '/bio', only: 'bio', rules: true },
+      { method: 'post', url: '/bio', only: 'bio' },
+      { method: 'post', url: '/bio', only: 'title', rules: true },
+      { method: 'post', url: '/bio', only: 'bio' },
+    ])
   })
 
   it('keeps working when the data holds a BigInt', async () => {
@@ -189,11 +508,11 @@ describe('stock Inertia useForm(method, url, data)', () => {
   })
 
   it("doesn't cache answers for values over 10,000 characters", async () => {
-    server = fakeServer({ 'post /bio': { bio: field([], { server: true }), title: field([], { server: true, depends: ['bio'] }) } })
-    const bio = 'a'.repeat(10_001)
-    for (const entry of ['bio', 'bio', 'title', 'title']) await client.post('/bio', { bio, title: 'x' }, { validate: [entry] }).catch(() => null)
+    server = fakeServer({ 'post /bio': { bio: field([], { server: true }) } })
+    const long = 'a'.repeat(10_001)
+    for (const bio of [long, long, 'b', 'b']) await client.post('/bio', { bio }, { validate: ['bio'] }).catch(() => null)
 
-    expect(server.requests).toHaveLength(4)
+    expect(server.requests.map((request) => request.only)).toEqual(['bio', 'bio', 'bio'])
   })
 
   it('fetches the rules again after an Inertia visit, even to the same page', async () => {
@@ -208,6 +527,41 @@ describe('stock Inertia useForm(method, url, data)', () => {
       { method: 'post', url: '/bio', only: 'bio', rules: true },
       { method: 'post', url: '/bio', only: 'bio', rules: true },
     ])
+  })
+
+  it('keeps rules and answers through polls, partial reloads and prefetches', async () => {
+    server = fakeServer({ 'post /bio': { bio: field([], { server: true }) } })
+    const check = () => client.post('/bio', { bio: 'ab' }, { validate: ['bio'] }).catch(() => null)
+    const finish = (visit: Record<string, unknown>) => {
+      const detail = { visit: { only: [], except: [], reset: [], prefetch: false, ...visit } }
+      for (const name of ['inertia:start', 'inertia:finish']) document.dispatchEvent(new CustomEvent(name, { detail }))
+    }
+    await check()
+
+    // usePoll() without only reloads every prop, and still marks the visit as a poll. On a page from
+    // router.query(), polls and reloads use QUERY.
+    finish({ method: 'get', poll: true })
+    finish({ method: 'get', only: ['notifications'] })
+    finish({ method: 'get', except: ['user'] })
+    finish({ method: 'get', reset: ['feed'] })
+    finish({ method: 'query', poll: true })
+    finish({ method: 'query', only: ['results'] })
+    // Inertia clears a prefetch's flag before the visit finishes.
+    const prefetch = { method: 'get', only: [], except: [], reset: [], prefetch: true }
+    document.dispatchEvent(new CustomEvent('inertia:start', { detail: { visit: prefetch } }))
+    document.dispatchEvent(new CustomEvent('inertia:prefetching', { detail: { visit: prefetch } }))
+    prefetch.prefetch = false
+    document.dispatchEvent(new CustomEvent('inertia:finish', { detail: { visit: prefetch } }))
+    await check()
+    expect(server.requests).toHaveLength(1)
+
+    // A submit that redirects back, even a partial one, and a full visit still forget.
+    for (const visit of [{ method: 'post', only: ['errors'] }, { method: 'get' }, { method: 'query' }]) {
+      finish(visit)
+      await check()
+    }
+    expect(server.requests).toHaveLength(4)
+    expect(server.requests.slice(1).every((request) => request.rules)).toBe(true)
   })
 
   it('ignores responses that arrive after a visit finished', async () => {
@@ -242,8 +596,8 @@ describe('stock Inertia useForm(method, url, data)', () => {
         signals.push(config.signal)
         // The first check after the rules arrive is still pending.
         if (signals.length === 2) return new Promise(() => {})
-        const rules = config.headers?.['Precognition-Rules'] === 'true'
-        const headers = { precognition: 'true', 'precognition-success': 'true' }
+        const rules = config.headers?.['Precognition-Rules'] === '2'
+        const headers = { precognition: 'true', 'precognition-success': 'true', 'precognition-rules': '2' }
         return rules ? { status: 200, data: { rules: { bio: field([], { server: true }) } }, headers } : { status: 204, data: '', headers }
       },
     })
@@ -252,6 +606,27 @@ describe('stock Inertia useForm(method, url, data)', () => {
     await next()
 
     expect(signals).toHaveLength(3)
+    expect(signals[1]?.aborted).toBe(true)
+  })
+
+  it.each([
+    ['one with a file', () => client.post('/bio', { bio: 'b', avatar: new File(['a'], 'a.jpg') }, { validate: ['bio'] })],
+    ['one that validates every field', () => client.post('/bio', { bio: 'b' })],
+  ])('cancels a pending plain Precognition check, like %s, when the next check is answered here', async (_, pending) => {
+    const signals: Array<AbortSignal | undefined> = []
+    client.useHttpClient({
+      request: async (config) => {
+        signals.push(config.signal)
+        if (signals.length === 2) return new Promise(() => {})
+        const headers = { precognition: 'true', 'precognition-success': 'true', 'precognition-rules': '2' }
+        return { status: 200, data: { rules: { bio: field([['max', ['3']]]) } }, headers }
+      },
+    })
+    await client.post('/bio', { bio: 'a' }, { validate: ['bio'] })
+    void pending()
+    await client.post('/bio', { bio: 'c' }, { validate: ['bio'] })
+
+    expect(signals).toHaveLength(2)
     expect(signals[1]?.aborted).toBe(true)
   })
 
@@ -272,6 +647,29 @@ describe('stock Inertia useForm(method, url, data)', () => {
       { method: 'post', url: '/bio', only: undefined },
       { method: 'post', url: '/bio', only: 'bio', rules: true },
     ])
+  })
+
+  it("asks the server again in a check made from a submit's own onSuccess", async () => {
+    server = fakeServer({ 'post /bio': { bio: field([], { server: true }) } })
+    const check = () => client.post('/bio', { bio: 'ab' }, { validate: ['bio'] })
+    await check()
+    await check()
+    await client.post('/bio', { bio: 'ab' }, { precognitive: false, onSuccess: check })
+
+    expect(server.requests.map((request) => request.only)).toEqual(['bio', undefined, 'bio'])
+  })
+
+  // Inertia runs a visit's onSuccess between inertia:start and inertia:finish.
+  it("asks the server again in a check made from an Inertia submit's own onSuccess", async () => {
+    server = fakeServer({ 'post /bio': { bio: field([], { server: true }) } })
+    const check = () => client.post('/bio', { bio: 'ab' }, { validate: ['bio'] })
+    const visit = { method: 'post', only: [], except: [], reset: [], prefetch: false }
+    await check()
+    document.dispatchEvent(new CustomEvent('inertia:start', { detail: { visit } }))
+    await check()
+    document.dispatchEvent(new CustomEvent('inertia:finish', { detail: { visit } }))
+
+    expect(server.requests.map((request) => request.rules)).toEqual([true, true])
   })
 
   it('caches rules and answers per URL, query string included', async () => {
@@ -344,27 +742,27 @@ describe('stock Inertia useForm(method, url, data)', () => {
   })
 
   it('asks the server every time about names with an escaped dot', async () => {
-    server = fakeServer({ 'post /dots': { 'a\\.b': field([], { server: true }), name: field([], { server: true, depends: ['a\\.b'] }) } })
-    const check = (value: string) => client.post('/dots', { 'a.b': value, name: 'x' }, { validate: ['a\\.b', 'name'] }).catch(() => null)
-    await check('one')
-    await check('two')
+    server = fakeServer({ 'post /dots': { 'a\\.b': field([], { server: true }) } })
+    const check = () => client.post('/dots', { 'a.b': 'one' }, { validate: ['a\\.b'] }).catch(() => null)
+    await check()
+    await check()
 
     expect(server.requests).toEqual([
-      { method: 'post', url: '/dots', only: 'a\\.b,name', rules: true },
-      { method: 'post', url: '/dots', only: 'a\\.b,name' },
+      { method: 'post', url: '/dots', only: 'a\\.b', rules: true },
+      { method: 'post', url: '/dots', only: 'a\\.b' },
     ])
   })
 
-  it('reads each value once per check, however many fields use it', async () => {
+  it('checks a thousand server fields quickly', async () => {
     const names = Array.from({ length: 1000 }, (_, i) => `f${i}`)
-    server = fakeServer({ 'post /many': Object.fromEntries(names.map((name) => [name, field([], { server: true, depends: ['list'] })])) })
-    const data = { list: Array.from({ length: 500 }, (_, i) => i), ...Object.fromEntries(names.map((name) => [name, 'x'])) }
+    server = fakeServer({ 'post /many': Object.fromEntries(names.map((name) => [name, field([], { server: true })])) })
+    const data = Object.fromEntries(names.map((name) => [name, 'x']))
     await client.post('/many', data, { validate: names }).catch(() => null)
     const start = performance.now()
     await client.post('/many', data, { validate: names }).catch(() => null)
 
     expect(performance.now() - start).toBeLessThan(100)
-    expect(server.requests).toHaveLength(1)
+    expect(server.requests).toHaveLength(2)
   })
 
   it('caches answers by what JSON sends, so boxed numbers match plain ones', async () => {
@@ -419,6 +817,328 @@ describe('stock Inertia useForm(method, url, data)', () => {
     expect(server.requests).toEqual([
       { method: 'post', url: '/elsewhere', only: 'title', rules: true },
       { method: 'post', url: '/elsewhere', only: 'title' },
+    ])
+  })
+
+  it("doesn't take rules from a response without the rules header, like an app's own rules key", async () => {
+    const asked: unknown[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        asked.push(config.headers?.['Precognition-Rules'])
+        const data = { errors: { bio: ['Taken.'] }, rules: { bio: field([['max', ['3']]]) } }
+        throw new HttpResponseError({ status: 422, data, headers: { precognition: 'true' } })
+      },
+    })
+    await client.post('/bio', { bio: 'a' }, { validate: ['bio'] }).catch(() => null)
+    await client.post('/bio', { bio: 'abcd' }, { validate: ['bio'] }).catch(() => null)
+
+    expect(asked).toEqual(['2', undefined])
+  })
+
+  it("doesn't remember answers from a 422 without errors, like abort(422)", async () => {
+    let requests = 0
+    client.useHttpClient({
+      request: async (config) => {
+        requests++
+        const asked = config.headers?.['Precognition-Rules'] === '2'
+        const data = { message: 'Slow down.', ...(asked ? { rules: { bio: field([], { server: true }) } } : {}) }
+        throw new HttpResponseError({ status: 422, data, headers: { precognition: 'true', ...(asked ? { 'precognition-rules': '2' } : {}) } })
+      },
+    })
+    const check = () => client.post('/bio', { bio: 'a' }, { validate: ['bio'] }).catch(() => null)
+    await check()
+    await check()
+    await check()
+
+    expect(requests).toBe(3)
+  })
+
+  it("doesn't remember answers from a 422 for a field it wasn't sent, like a captcha middleware checks first", async () => {
+    let requests = 0
+    client.useHttpClient({
+      request: async (config) => {
+        requests++
+        if (config.headers?.['Precognition-Rules'] === '2') {
+          const headers = { precognition: 'true', 'precognition-rules': '2', 'precognition-success': 'true' }
+          return { status: 200, data: { rules: { bio: field([], { server: true }) } }, headers }
+        }
+        throw new HttpResponseError({ status: 422, data: { errors: { captcha: ['Try again.'] } }, headers: { precognition: 'true' } })
+      },
+    })
+    const shown: unknown[] = []
+    const check = (bio: string) =>
+      client.post('/bio', { bio }, { validate: ['bio'], onValidationError: (response) => shown.push(response.data.errors) }).catch(() => null)
+    await check('a')
+    await check('ab')
+    await check('ab')
+
+    expect(requests).toBe(3)
+    expect(shown).toEqual([{ captcha: ['Try again.'] }, { captcha: ['Try again.'] }])
+  })
+
+  it('asks for the rules again after middleware turns away the first check with a 422', async () => {
+    let captcha = true
+    const asked: boolean[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        const rules = config.headers?.['Precognition-Rules'] === '2'
+        asked.push(rules)
+        if (captcha) throw new HttpResponseError({ status: 422, data: { errors: { captcha: ['Try again.'] } }, headers: { precognition: 'true' } })
+        const headers = { precognition: 'true', 'precognition-success': 'true', ...(rules ? { 'precognition-rules': '2' } : {}) }
+        return rules ? { status: 200, data: { rules: { bio: field([['max', ['3']]]) } }, headers } : { status: 204, data: '', headers }
+      },
+    })
+    const check = (bio: string) => client.post('/bio', { bio }, { validate: ['bio'] }).catch(() => null)
+    await check('a')
+    captcha = false
+    await check('ab')
+    await check('abcd')
+
+    expect(asked).toEqual([true, true])
+  })
+
+  it('only remembers a 422 for a single field, since a rule can fail another field by name', async () => {
+    // a's rule fails b while a is x, like $fail('b', ...) in a closure, so a asks every time.
+    const rules = { a: field([], { server: true, fresh: true }), b: field([], { server: true }) }
+    const sent: string[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        const asked = config.headers?.['Precognition-Rules'] === '2'
+        const only = String(config.headers?.['Precognition-Validate-Only'])
+        sent.push(only)
+        const headers = { precognition: 'true', ...(asked ? { 'precognition-rules': '2' } : {}) }
+        if (only.split(',').includes('a') && (config.data as { a: string }).a === 'x') {
+          throw new HttpResponseError({ status: 422, data: { errors: { b: ['Clashes with a.'] }, ...(asked ? { rules } : {}) }, headers })
+        }
+        const success = { ...headers, 'precognition-success': 'true' }
+        return asked ? { status: 200, data: { rules }, headers: success } : { status: 204, data: '', headers: success }
+      },
+    })
+    const shown: unknown[] = []
+    const check = (a: string) =>
+      client
+        .post('/pair', { a, b: 'same' }, { validate: ['a', 'b'], onValidationError: (response) => void shown.push(response.data.errors), onPrecognitionSuccess: () => void shown.push({}) })
+        .catch(() => null)
+    await check('x')
+    await check('y')
+
+    expect(sent).toEqual(['a,b', 'a,b'])
+    expect(shown).toEqual([{ b: ['Clashes with a.'] }, {}])
+  })
+
+  it('stops asking for the rules when a 422 without them is about a key that a * in the sent name covers', async () => {
+    const asked: boolean[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        asked.push(config.headers?.['Precognition-Rules'] === '2')
+        throw new HttpResponseError({ status: 422, data: { errors: { 'items.0.sku': ['Taken.'] } }, headers: { precognition: 'true' } })
+      },
+    })
+    const check = () => client.post('/orders', { items: [{ sku: 'a' }] }, { validate: ['items.*.sku'] }).catch(() => null)
+    await check()
+    await check()
+
+    expect(asked).toEqual([true, false])
+  })
+
+  it('stops asking for the rules when a 422 without them is about a field with an escaped dot', async () => {
+    const asked: boolean[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        asked.push(config.headers?.['Precognition-Rules'] === '2')
+        // Laravel reports the rule key a\.b as a.b.
+        throw new HttpResponseError({ status: 422, data: { errors: { 'a.b': ['Taken.'] } }, headers: { precognition: 'true' } })
+      },
+    })
+    const check = () => client.post('/dots', { 'a.b': 'x' }, { validate: ['a\\.b'] }).catch(() => null)
+    await check()
+    await check()
+
+    expect(asked).toEqual([true, false])
+  })
+
+  it("lets what an app's onBefore throws through, without running it again", async () => {
+    await client.post('/users', { name: 'Ana' }, { validate: ['name'] })
+    server.requests.length = 0
+    let calls = 0
+    const onBefore = () => {
+      calls++
+      if (calls === 1) throw new Error('The app threw.')
+      return true
+    }
+
+    expect(() => client.post('/users', { name: 'Ana', email: 'ana@example.com' }, { validate: ['name', 'email'], onBefore })).toThrow('The app threw.')
+    expect(calls).toBe(1)
+    expect(server.requests).toEqual([])
+  })
+
+  it("throws what an app's onBefore or onStart throws when the browser answers the check itself", async () => {
+    await client.post('/users', { name: 'Ana' }, { validate: ['name'] })
+    server.requests.length = 0
+    const thrower = () => {
+      throw new Error('The app threw.')
+    }
+
+    expect(() => client.post('/users', { name: 'Ana' }, { validate: ['name'], onBefore: thrower })).toThrow('The app threw.')
+    expect(() => client.post('/users', { name: '' }, { validate: ['name'], onStart: thrower })).toThrow('The app threw.')
+    expect(server.requests).toEqual([])
+  })
+
+  it('rejects, and still finishes, when a later callback throws in a check the browser answers itself', async () => {
+    await client.post('/users', { name: 'Ana' }, { validate: ['name'] })
+    const onFinish = vi.fn()
+    const onValidationError = () => {
+      throw new Error('The app threw.')
+    }
+
+    await expect(client.post('/users', { name: '' }, { validate: ['name'], onValidationError, onFinish })).rejects.toThrow('The app threw.')
+    expect(onFinish).toHaveBeenCalledOnce()
+  })
+
+  it('runs the other callbacks of a check the browser answers itself after the call has returned, as when the server answers', async () => {
+    await client.post('/users', { name: 'Ana' }, { validate: ['name'] })
+    const order: string[] = []
+    const config = {
+      validate: ['name'],
+      onStart: () => void order.push('start'),
+      onPrecognitionSuccess: () => void order.push('success'),
+      onValidationError: () => void order.push('error'),
+      onFinish: () => void order.push('finish'),
+    }
+
+    const failing = client.post('/users', { name: '' }, config)
+    order.push('returned')
+    await failing
+    const passing = client.post('/users', { name: 'Ana' }, config)
+    order.push('returned')
+    await passing
+
+    expect(order).toEqual(['start', 'returned', 'error', 'finish', 'start', 'returned', 'success', 'finish'])
+    expect(server.requests).toHaveLength(1)
+  })
+
+  it('hands onSuccess what onPrecognitionSuccess resolved with, even nothing, in a check the browser answers itself', async () => {
+    await client.post('/users', { name: 'Ana' }, { validate: ['name'] })
+    const onSuccess = vi.fn()
+
+    await client.post('/users', { name: 'Ana' }, { validate: ['name'], onPrecognitionSuccess: async () => undefined, onSuccess })
+
+    expect(onSuccess).toHaveBeenCalledWith(undefined)
+  })
+
+  it('hands onSuccess nothing too when the first check comes back without rules', async () => {
+    const onSuccess = vi.fn()
+
+    await client.post('/plain', { name: 'Ana' }, { validate: ['name'], onPrecognitionSuccess: async () => undefined, onSuccess })
+
+    expect(onSuccess).toHaveBeenCalledWith(undefined)
+  })
+
+  it('cancels a check the browser answers itself when a newer request for the form comes in the same tick, as laravel-precognition does', async () => {
+    await client.post('/users', { name: 'Ana' }, { validate: ['name'] })
+    const calls: string[] = []
+    const check = (name: string, label: string) =>
+      client.post('/users', { name }, {
+        validate: ['name'],
+        onSuccess: () => void calls.push(`${label} passed`),
+        onValidationError: () => void calls.push(`${label} failed`),
+        onFinish: () => void calls.push(`${label} finished`),
+      })
+    const [older, newer] = await Promise.allSettled([check('Ana', 'older'), check('', 'newer')])
+
+    expect(older).toMatchObject({ status: 'rejected', reason: expect.any(HttpCancelledError) })
+    expect(newer.status).toBe('fulfilled')
+    expect(calls).toEqual(['older finished', 'newer failed', 'newer finished'])
+    expect(server.requests).toHaveLength(1)
+  })
+
+  it('leaves a check with a signal of its own to the app to cancel, as laravel-precognition does', async () => {
+    const signals: Array<AbortSignal | undefined> = []
+    client.useHttpClient({
+      request: async (config) => {
+        signals.push(config.signal)
+        const headers = { precognition: 'true', 'precognition-success': 'true', 'precognition-rules': '2' }
+        const rules = { bio: field([], { server: true }), title: field([['required']]) }
+        return config.headers?.['Precognition-Rules'] === '2' ? { status: 200, data: { rules }, headers } : { status: 204, data: '', headers }
+      },
+    })
+    const { signal } = new AbortController()
+    const data = { bio: 'a', title: 'b' }
+    await client.post('/bio', data, { validate: ['title'] })
+    const settled = await Promise.allSettled([
+      client.post('/bio', data, { validate: ['bio'], signal }),
+      client.post('/bio', data, { validate: ['title'], signal }),
+      client.post('/bio', data, { validate: ['title'] }),
+    ])
+
+    expect(signals[1]).toBe(signal)
+    expect(signal.aborted).toBe(false)
+    expect(settled.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled'])
+  })
+
+  it("gives a 422 the browser answers itself its first error as the message, as Laravel's has", async () => {
+    await client.post('/users', { name: 'Ana' }, { validate: ['name'] })
+    const shown: unknown[] = []
+    await client.post('/users', { name: '', age: '9' }, { validate: ['name', 'age'], onValidationError: (response) => void shown.push(response.data) })
+
+    expect(shown).toEqual([{ message: 'required failed', errors: { name: ['required failed'], age: ['min failed'] } }])
+  })
+
+  it("doesn't remember the other fields of a 422 that came before their rules ran, like from failedAuthorization()", async () => {
+    const rules = { code: field([], { server: true }), username: field([], { server: true }) }
+    const sent: string[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        const asked = config.headers?.['Precognition-Rules'] === '2'
+        const only = String(config.headers?.['Precognition-Validate-Only'])
+        sent.push(only)
+        const data = config.data as { code: string; username: string }
+        const headers = { precognition: 'true', ...(asked ? { 'precognition-rules': '2' } : {}) }
+        // authorize() turns away an expired code, and failedAuthorization() throws for it before any rule runs.
+        const taken = only.split(',').includes('username') && data.username === 'taken'
+        const errors = data.code === 'expired' ? { code: ['Expired.'] } : taken ? { username: ['Taken.'] } : null
+        if (errors) throw new HttpResponseError({ status: 422, data: { errors, ...(asked ? { rules } : {}) }, headers })
+        const success = { ...headers, 'precognition-success': 'true' }
+        return asked ? { status: 200, data: { rules }, headers: success } : { status: 204, data: '', headers: success }
+      },
+    })
+    const shown: unknown[] = []
+    const check = (code: string, validate: string[]) =>
+      client
+        .post('/join', { code, username: 'taken' }, { validate, onValidationError: (response) => void shown.push(response.data.errors), onPrecognitionSuccess: () => void shown.push({}) })
+        .catch(() => null)
+    await check('open', ['code'])
+    await check('expired', ['code', 'username'])
+    await check('open', ['code', 'username'])
+
+    expect(sent).toEqual(['code', 'code,username', 'username'])
+    expect(shown.at(-1)).toEqual({ username: ['Taken.'] })
+  })
+
+  it("runs the app's success callbacks once when its determineSuccessUsing() takes the first check's 200", async () => {
+    client.determineSuccessUsing((response) => response.headers?.['precognition-success'] === 'true')
+    const calls: string[] = []
+    await client.post('/users', blank(), {
+      validate: ['name'],
+      onPrecognitionSuccess: (response) => void calls.push(`precognition ${response.status}`),
+      onSuccess: (response) => void calls.push(`success ${response.status}`),
+    })
+    client.determineSuccessUsing((response) => response.status === 204 && response.headers?.['precognition-success'] === 'true')
+
+    expect(calls).toEqual(['precognition 204', 'success 204'])
+  })
+
+  it("doesn't remember answers while the data holds half an emoji, since PHP then drops the whole body", async () => {
+    server = fakeServer({ 'post /bio': { bio: field([], { server: true }) } })
+    const check = (bio: string, title: string) => client.post('/bio', { bio, title }, { validate: ['bio'] }).catch(() => null)
+    await check('a', 'Hi')
+    await check('ab', '😀'.slice(0, 1))
+    await check('ab', 'Hi')
+
+    expect(server.requests).toEqual([
+      { method: 'post', url: '/bio', only: 'bio', rules: true },
+      { method: 'post', url: '/bio', only: 'bio' },
+      { method: 'post', url: '/bio', only: 'bio' },
     ])
   })
 
@@ -521,6 +1241,13 @@ describe('requests left to plain Precognition', () => {
 
   it('leaves requests with their own Content-Type alone', async () => {
     const config = { validate: ['name'], headers: { 'content-type': 'multipart/form-data' } }
+    await client.post('/users', { name: 'Way too long name' }, config).catch(() => null)
+
+    expect(server.requests).toEqual([{ method: 'post', url: '/users', only: 'name' }])
+  })
+
+  it('leaves requests alone whose X-HTTP-Method-Override picks the method Laravel routes them by', async () => {
+    const config = { validate: ['name'], headers: { 'X-HTTP-Method-Override': 'PUT' } }
     await client.post('/users', { name: 'Way too long name' }, config).catch(() => null)
 
     expect(server.requests).toEqual([{ method: 'post', url: '/users', only: 'name' }])

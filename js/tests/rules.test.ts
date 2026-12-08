@@ -168,7 +168,7 @@ describe('rules match Laravel', () => {
     expect(passes('starts_with', 'abc', ['x', 'ab'])).toBe(true)
     expect(passes('ends_with', 'abc', ['b'])).toBe(false)
     expect(passes('doesnt_start_with', 'admin1', ['admin'])).toBe(false)
-    expect(passes('not_regex', 'Admin1', ['^admin', 'i'])).toBe(false)
+    expect(passes('not_regex', 'Admin1', ['^admin', 'i', '0'])).toBe(false)
   })
 
   it('only checks email where every Laravel release agrees', () => {
@@ -208,15 +208,15 @@ describe('rules match Laravel', () => {
     // A whole number arrives as an integer, within 64 bits, and a larger one as a float.
     expect(outcome('integer', 2 ** 60)).toBe('pass')
     expect(outcome('integer', 2 ** 63)).toBe('server')
-    expect(outcome('regex', -(2 ** 63), ['^-?\\d+$', ''])).toBe('server')
-    expect(outcome('regex', -(2 ** 62), ['^-?\\d+$', ''])).toBe('pass')
+    expect(outcome('regex', -(2 ** 63), ['^-?\\d+$', '', '2'])).toBe('server')
+    expect(outcome('regex', -(2 ** 62), ['^-?\\d+$', '', '2'])).toBe('pass')
     expect(outcome('integer', '9223372036854775807')).toBe('pass')
     expect(outcome('integer', '9223372036854775808')).toBe('fail')
     expect(outcome('integer', '\f42', [], {}, 'password')).toBe('fail')
     // PHP writes a fraction with its own precision, so rules that read it as text ask the server.
     expect(outcome('integer', 1.5)).toBe('server')
-    expect(outcome('regex', 1.5, ['^\\d+$', ''])).toBe('server')
-    expect(outcome('regex', 123, ['^\\d+$', ''])).toBe('pass')
+    expect(outcome('regex', 1.5, ['^\\d+$', '', '1'])).toBe('server')
+    expect(outcome('regex', 123, ['^\\d+$', '', '1'])).toBe('pass')
     expect(outcome('decimal', 9.99, ['2'])).toBe('server')
     expect(outcome('decimal', '9.99', ['2'])).toBe('pass')
     // PHP's $ also matches before a final line break, which only an untrimmed field can have.
@@ -246,22 +246,105 @@ describe('rules match Laravel', () => {
 
   it('asks the server about text PHP matches differently', () => {
     // PHP matches bytes, its . also matches \r, and its $ also matches before a final line break.
-    expect(outcome('regex', 'é', ['^.$', ''])).toBe('server')
-    expect(outcome('regex', 'a\rb', ['^a.b$', ''])).toBe('server')
-    expect(outcome('regex', 'a\n', ['^a$', ''], {}, 'password')).toBe('server')
-    expect(outcome('regex', 'abc', ['^a.c$', ''])).toBe('pass')
+    expect(outcome('regex', 'é', ['^.$', '', '0'])).toBe('server')
+    expect(outcome('regex', 'a\rb', ['^a.b$', '', '0'])).toBe('server')
+    expect(outcome('regex', 'a\n', ['^a$', '', '0'], {}, 'password')).toBe('server')
+    expect(outcome('regex', 'abc', ['^a.c$', '', '0'])).toBe('pass')
   })
 
-  it('asks the server about regex input over 255 characters', () => {
-    expect(outcome('regex', 'a'.repeat(255), ['^a+$', ''])).toBe('pass')
-    expect(outcome('not_regex', '<'.repeat(256), ['<[^>]*>', ''])).toBe('server')
+  it('checks shorter text the slower a pattern can get', () => {
+    expect(outcome('regex', 'a'.repeat(100_000), ['^a+$', '', '1'])).toBe('pass')
+    expect(outcome('regex', 'a'.repeat(25_000), ['^a*a*$', '', '2'])).toBe('pass')
+    expect(outcome('regex', 'a'.repeat(25_001), ['^a*a*$', '', '2'])).toBe('server')
+    expect(outcome('regex', 'a'.repeat(290), ['^a*a*a*a*$', '', '4'])).toBe('pass')
+    expect(outcome('regex', 'a'.repeat(291), ['^a*a*a*a*$', '', '4'])).toBe('server')
+    expect(outcome('not_regex', '<'.repeat(25_001), ['<[^>]*>', '', '2'])).toBe('server')
+    // Text beyond ASCII runs about twelve times slower, so it gets the next cost's limit, up to cost 6.
+    expect(outcome('regex', 'é'.repeat(1_250), ['^\\p{L}*\\p{L}*$', 'u', '2'])).toBe('pass')
+    expect(outcome('regex', 'é'.repeat(1_251), ['^\\p{L}*\\p{L}*$', 'u', '2'])).toBe('server')
+    expect(outcome('regex', 'é'.repeat(50), [`^${'\\p{L}*'.repeat(6)}$`, 'u', '6'])).toBe('pass')
+    expect(outcome('regex', 'é'.repeat(51), [`^${'\\p{L}*'.repeat(6)}$`, 'u', '6'])).toBe('server')
+    expect(outcome('regex', 'é', [`^${'\\p{L}*'.repeat(7)}$`, 'u', '7'])).toBe('server')
+    expect(outcome('regex', 'e', [`^${'\\p{L}*'.repeat(7)}$`, 'u', '7'])).toBe('pass')
+    // A pattern without a cost, or with one PHP never sends, goes to the server.
+    expect(outcome('regex', 'a', ['^a$', ''])).toBe('server')
+    expect(outcome('regex', 'a', ['^a$', '', '9'])).toBe('server')
+  })
+
+  it('leaves a not_regex failure to the server on text PHP may give up on', () => {
+    const slow = [`${'\\d*'.repeat(7)}[02-9x]`, '', '8']
+    expect(outcome('not_regex', `${'1'.repeat(13)}yx`, slow)).toBe('fail')
+    expect(outcome('not_regex', `${'1'.repeat(14)}yx`, slow)).toBe('server')
+    expect(outcome('not_regex', 'y'.repeat(38), slow)).toBe('pass')
+    // Laravel fails regex either way, so a regex failure stays here.
+    expect(outcome('regex', '1'.repeat(17), slow)).toBe('fail')
+    // With pcre.jit off, PHP also counts each group it enters, so a group lowers the length trusted.
+    const grouped = [`${'\\d*'.repeat(6)}()[02-9x]`, '', '7']
+    expect(outcome('not_regex', `${'1'.repeat(13)}yx`, grouped)).toBe('fail')
+    expect(outcome('not_regex', `${'1'.repeat(14)}yx`, grouped)).toBe('server')
+  })
+
+  it('checks text beyond ASCII with the u flag, and leaves its failures to the server', () => {
+    const name = "^[\\p{L}\\p{M}'-]{2,} +[\\p{L}\\p{M}'-]{2,}[\\p{L}\\p{M} '-]*$"
+    expect(outcome('regex', 'José Núñez', [name, 'u', '4'])).toBe('pass')
+    expect(outcome('regex', 'John Doe', [name, 'u', '4'])).toBe('pass')
+    expect(outcome('regex', 'John', [name, 'u', '4'])).toBe('fail')
+    // PHP's Unicode tables can differ from the browser's, so only a pass is trusted.
+    expect(outcome('regex', '李 小龙', [name, 'u', '4'])).toBe('server')
+    expect(outcome('not_regex', 'José', ['\\p{N}', 'u', '2'])).toBe('pass')
+    expect(outcome('not_regex', 'José1', ['\\p{N}', 'u', '2'])).toBe('server')
+    // Without the u flag PHP matches bytes, and a lone surrogate can't reach PHP as text.
+    expect(outcome('regex', 'José Núñez', ['^.+ .+$', '', '2'])).toBe('server')
+    expect(outcome('regex', '\uD800', ['^\\P{L}$', 'u', '0'])).toBe('server')
+  })
+
+  it("leaves text beyond ASCII to the server when PHP's escapes read it differently", () => {
+    // With u, PHP's \d, \w and \b take digits and letters from any script.
+    expect(outcome('not_regex', 'abc٣', ['\\d', 'u', '1'])).toBe('server')
+    expect(outcome('regex', 'écat', ['\\bcat', 'u', '1'])).toBe('server')
+    expect(outcome('regex', 'é', ['^[\\W]+$', 'u', '1'])).toBe('server')
+    expect(outcome('not_regex', 'abc3', ['\\d', 'u', '1'])).toBe('fail')
+    expect(outcome('regex', 'é\\d', ['\\\\d', 'u', '1'])).toBe('pass')
+    // PHP's \s and . read these differently.
+    for (const character of ['\u0085', '\u180E', '\uFEFF', '\u2028', '\u2029']) {
+      expect(outcome('not_regex', `a${character}b`, ['\\s', 'u', '1'])).toBe('server')
+    }
+    expect(outcome('not_regex', 'é', ['\\s', 'u', '1'])).toBe('pass')
+  })
+
+  it('takes only true and false for boolean:strict', () => {
+    expect(passes('boolean', true, ['strict'])).toBe(true)
+    expect(passes('boolean', false, ['strict'])).toBe(true)
+    expect(passes('boolean', 1, ['strict'])).toBe(false)
+    expect(passes('boolean', '1', ['strict'])).toBe(false)
+    expect(passes('boolean', 1)).toBe(true)
+  })
+
+  it('passes real YYYY-MM-DD dates and asks the server about the rest', () => {
+    expect(outcome('date', '2024-02-29')).toBe('pass')
+    expect(outcome('date_format', '0001-01-01', ['Y-m-d'])).toBe('pass')
+    for (const value of ['2023-02-29', '0000-01-01', '2024-1-05', 'next monday', '2024-01-01 10:00', 20240101, null, []]) {
+      expect(outcome('date', value)).toBe('server')
+    }
+  })
+
+  it('trusts only a passing date comparison', () => {
+    expect(outcome('after', '2031-02-04', ['2031-02-03'])).toBe('pass')
+    expect(outcome('after', '2031-02-03', ['2031-02-03'])).toBe('server')
+    expect(outcome('after_or_equal', '2031-02-03', ['2031-02-03'])).toBe('pass')
+    expect(outcome('before', '2031-02-02', ['2031-02-03'])).toBe('pass')
+    expect(outcome('before', '2031-02-04', ['2031-02-03'])).toBe('server')
+    expect(outcome('before_or_equal', '2031-02-03', ['2031-02-03'])).toBe('pass')
+    expect(outcome('date_equals', '2031-02-03', ['2031-02-03'])).toBe('pass')
+    expect(outcome('date_equals', '2031-02-04', ['2031-02-03'])).toBe('server')
+    expect(outcome('after', 'tomorrow', ['2031-02-03'])).toBe('server')
   })
 
   it('runs the patterns PHP sends as is', () => {
-    expect(passes('regex', 'ABC', ['^[a-z]+$', 'i'])).toBe(true)
-    expect(passes('regex', 'AB1', ['^[a-z]+$', 'i'])).toBe(false)
-    expect(outcome('regex', 'a\nb', ['^a.b$', 's'])).toBe('pass')
-    expect(outcome('regex', 'a\nb', ['^a.b$', ''])).toBe('fail')
+    expect(passes('regex', 'ABC', ['^[a-z]+$', 'i', '1'])).toBe(true)
+    expect(passes('regex', 'AB1', ['^[a-z]+$', 'i', '1'])).toBe(false)
+    expect(outcome('regex', 'a\nb', ['^a.b$', 's', '0'])).toBe('pass')
+    expect(outcome('regex', 'a\nb', ['^a.b$', '', '0'])).toBe('fail')
   })
 })
 
@@ -347,6 +430,14 @@ describe('the engine', () => {
     expect(checkField({ x: field([['required']]) }, browserRules, 'x', {}).message).toBe('required failed')
   })
 
+  // Laravel marked a field that isn't there with this text, so older versions skip a field that holds it.
+  it('asks the server about a nested field with sometimes that holds the text __missing__', () => {
+    const fields = { 'user.name': field([['max', ['5']]], { sometimes: true }), name: field([['max', ['5']]], { sometimes: true }) }
+    expect(checkField(fields, browserRules, 'user.name', { user: { name: '__missing__' } })).toEqual({ message: null, server: true })
+    expect(checkField(fields, browserRules, 'user.name', { user: { name: '__missing' } }).message).toBe('max failed')
+    expect(checkField(fields, browserRules, 'name', { name: '__missing__' }).message).toBe('max failed')
+  })
+
   it('skips non-implicit rules for a missing value', () => {
     expect(checkField({ x: field([['email']]) }, browserRules, 'x', {}).message).toBeNull()
   })
@@ -396,7 +487,7 @@ describe('the engine', () => {
     const missing: RuleValidators = { required: browserRules.required }
     expect(checkField({ x: field([['required'], ['email']]) }, missing, 'x', { x: 'a' }).server).toBe(true)
 
-    const invalidPattern = { x: field([['regex', ['(?<!', '']]]) }
+    const invalidPattern = { x: field([['regex', ['(?<!', '', '0']]]) }
     expect(checkField(invalidPattern, browserRules, 'x', { x: 'a' })).toEqual({ message: null, server: true })
   })
 
@@ -437,6 +528,14 @@ describe('the engine', () => {
     expect(received({ name: 'Taylor' })).not.toBeNull()
   })
 
+  // PHP reads JSON 511 levels deep and drops a body that goes deeper, so Laravel validates an empty form.
+  it('leaves data nested deeper than PHP reads to the server', () => {
+    const nested = (levels: number) => Array.from({ length: levels - 1 }).reduce<Record<string, unknown>>((inner) => ({ a: inner }), { a: 'x' })
+    expect(received(nested(511))).not.toBeNull()
+    expect(received(nested(512))).toBeNull()
+    expect(checkField({ name: field([['required']]) }, browserRules, 'name', { name: '', deep: nested(511) })).toEqual({ message: null, server: true })
+  })
+
 })
 
 describe("the app's own rules", () => {
@@ -459,18 +558,42 @@ describe("the app's own rules", () => {
     expect(answer(validators, 'max', 'abcd', ['3'])).toBe('fail')
   })
 
-  it('leaves the field to the server unless the check answers true or false', () => {
+  it('leaves the field to the server unless the check answers true, false or a key it has a message for', () => {
     const unsure: RuleValidators = {
       asks: () => askServer(),
       throws: () => {
         throw new Error('Not sure.')
       },
       nothing: () => undefined as unknown as boolean,
-      truthy: () => 'yes' as unknown as boolean,
+      unknownKey: () => 'yes',
     }
     const validators = withAppRules(unsure)
 
     for (const name of Object.keys(unsure)) expect(answer(validators, name, 'a'), name).toBe('server')
+  })
+
+  it('shows the message whose key the check returns', () => {
+    const messages = { length: 'Too short.', format: 'Letters only.' }
+    const validators = withAppRules({ username: (value) => (typeof value !== 'string' ? askServer() : value.length < 3 ? 'length' : /^[a-z]+$/.test(value) || 'format') })
+    const check = (value: unknown) => checkField({ x: field([['username', [], { message: 'Too short.', messages }]]) }, validators, 'x', { x: value }).message
+
+    expect(check('ab')).toBe('Too short.')
+    expect(check('ab1')).toBe('Letters only.')
+    expect(check('abc')).toBeNull()
+    // A list of messages comes as an array, whose length isn't a message.
+    expect(checkField({ x: field([['username', [], { messages: ['Too short.'] as unknown as Record<string, string> }]]) }, withAppRules({ username: () => 'length' }), 'x', { x: 'a' }).server).toBe(true)
+  })
+
+  it('runs a rule marked implicit on empty fields too', () => {
+    const validators = withAppRules({ filled_in: (value) => value !== undefined && value !== null })
+    const check = (data: Record<string, unknown>, implicit: boolean) =>
+      checkField({ x: field([['filled_in', [], { implicit }]], { nullable: true }) }, validators, 'x', data).message
+
+    for (const data of [{}, { x: null }, { x: '' }, { x: '  ' }]) {
+      expect(check(data, true), JSON.stringify(data)).toBe('filled_in failed')
+      expect(check(data, false), JSON.stringify(data)).toBeNull()
+    }
+    expect(check({ x: 'a' }, true)).toBeNull()
   })
 
   it('replaces a built-in check with one of the same name, and leaves the built-in list alone', () => {

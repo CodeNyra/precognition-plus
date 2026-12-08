@@ -18,6 +18,26 @@ export const phpTrim = (text: string) => trimEnds(text, /^[ \t\n\r\0\v]$/)
 
 export const param = (rule: { params: string[] }, index = 0) => Number(rule.params[index])
 
+// A real YYYY-MM-DD date. Laravel reads anything else with strtotime(), so the server decides.
+export function isoDate(value: unknown): string {
+  const match = typeof value === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null
+  if (!match) return askServer()
+  const [year, month, day] = match.slice(1).map(Number)
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+  return year > 0 && days !== undefined && day >= 1 && day <= days ? (value as string) : askServer()
+}
+
+// Both dates are midnight in the app's timezone, so their text orders them. The rule's date can go
+// stale, so only a pass is trusted.
+export const compareDates =
+  (passes: (order: number) => boolean): RuleValidator =>
+  (value, rule) => {
+    const date = isoDate(value)
+    const other = rule.params[0] ?? askServer()
+    return passes(date < other ? -1 : date > other ? 1 : 0) || askServer()
+  }
+
 // An exact decimal, compared the way brick/math does, kept as its digits and its decimal places.
 type Decimal = { digits: bigint; scale: number }
 
@@ -61,12 +81,43 @@ export function isIn(value: unknown, options: string[]): boolean {
   return options.some((option) => isNumeric(option) && Number(option) === number) ? askServer() : false
 }
 
-// PHP matches bytes, its . matches \r and its $ matches before a final newline, so only plain ASCII
-// without those runs here. Text over 255 characters goes to the server too, since a slow pattern
-// can take JavaScript seconds on it.
-export function pcreMatches(text: string, pattern: string, flags: string): boolean {
-  if (text.length > 255 || !isAscii(text) || /\r|\n$/.test(text)) return askServer()
-  return new RegExp(pattern, flags).test(text)
+// The longest text checked here for each cost PHP sends with a pattern. JavaScript has no backtracking
+// limit like PHP's, so each keeps the slowest pattern of that cost to about three seconds, or a few
+// times that when groups or a long run of plain characters follow the repeats.
+// Keep in step with MAX_COST in php/src/Support/JavaScriptPattern.php.
+const REGEX_LIMITS = [Infinity, Infinity, 25_000, 1_250, 290, 125, 72, 50, 38]
+
+// The longest text PHP is sure to finish for each cost. Past pcre.backtrack_limit's default of a
+// million steps it gives up, and Laravel then fails regex but passes not_regex.
+const PHP_LIMITS = [Infinity, 999_997, 1_411, 178, 66, 37, 25, 19, 15]
+
+// Whether regex (or not_regex, when negated) passes. PHP matches bytes, its . matches \r and its $
+// matches before a final newline, so text with those goes to the server, and so does text beyond
+// ASCII that PHP may read differently. Even when it shouldn't, PHP's Unicode tables can differ from
+// the browser's, so beyond ASCII only a pass is trusted and the server decides a failure. The
+// server also decides a not_regex failure on text PHP may give up on.
+export function pcrePasses(text: string, [pattern, flags = '', cost]: string[], negated: boolean): boolean {
+  const ascii = isAscii(text)
+  // Browsers run text beyond ASCII about twelve times slower, so it gets the next cost's limit. That
+  // holds up to cost 6, so from cost 7 the server checks it.
+  const limit = ascii ? REGEX_LIMITS[Number(cost)] : Number(cost) < 7 ? REGEX_LIMITS[Number(cost) + 1] : undefined
+
+  if (text.length > (limit ?? -1) || /\r|\n$/.test(text) || (!ascii && !readsUnicodeAlike(pattern, flags, text))) {
+    return askServer()
+  }
+
+  const passes = new RegExp(pattern, flags).test(text) !== negated
+  // With pcre.jit off, PHP also counts each group it enters, so here each ( counts one more.
+  const trusted = ascii && !(negated && text.length > (PHP_LIMITS[Number(cost) + pattern.split('(').length - 1] ?? -1))
+  return passes || trusted ? passes : askServer()
+}
+
+// Text beyond ASCII needs the u flag. Even with it, PHP's \d, \w and \b and their capitals take
+// digits and letters from any script, its \s and . read U+0085, U+180E, U+FEFF, U+2028 and U+2029
+// differently, and it can't read a lone surrogate.
+function readsUnicodeAlike(pattern: string, flags: string, text: string): boolean {
+  const escapes = pattern.match(/\\./g) ?? []
+  return flags.includes('u') && !escapes.some((escape) => 'dDwWbB'.includes(escape[1])) && !/[\p{Cs}\u0085\u180E\uFEFF\u2028\u2029]/u.test(text)
 }
 
 export const isAscii = (text: string) => /^[\x00-\x7F]*$/.test(text)

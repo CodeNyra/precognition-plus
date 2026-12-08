@@ -35,8 +35,10 @@ From then on, every FormRequest on a route with `HandlePrecognitiveRequests` get
 ## How it works
 
 1. A form's first validation request goes to the server as usual, and the response also carries the FormRequest's browser rules, with Laravel's own messages.
-2. After that, browser rules run in the browser. A field with a server rule is sent on its own once its browser rules pass, and only if its value, or a field its rules read, has changed.
+2. After that, browser rules run in the browser. A field with a server rule is sent once its browser rules pass, unless the server already answered for that value. When its rules read another field, or hold your own code like a closure, it sends the whole check to the server every time instead, as plain Precognition does, so while it's touched and passes its browser rules, every check of the form is a request. [`#[BrowserCache]`](docs/custom-rules.md#answers-from-the-server) lets a field reuse answers again when its code only reads its value and none of its rules read another field.
 3. Submitting still runs every rule on the server, as before.
+
+An Inertia visit or a submit through Precognition drops the rules and remembered answers. Polls, partial reloads and prefetches keep them. After a save Precognition Plus can't see, like a `useHttp()` submit, call `forgetPrecognitionPlus()` if the rules or answers depend on what was saved.
 
 ## Keeping rules private
 
@@ -57,6 +59,8 @@ class CheckoutRequest extends FormRequest
     }
 }
 ```
+
+`rules()` runs with whatever the requester sends, so parameters built from the input can be read for any input. With `Rule::in(Member::where('team_id', $this->input('team_id'))->pluck('id'))`, anyone can send another team's id and get that team's members back, since the rules come with the response even when validation fails. Name such fields in `#[ServerOnly]` too.
 
 Rules the browser doesn't run, like `Rule::exists()` or a closure, never leave the server anyway.
 

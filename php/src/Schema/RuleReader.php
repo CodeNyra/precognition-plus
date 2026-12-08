@@ -4,9 +4,10 @@ namespace CodeNyra\PrecognitionPlus\Schema;
 
 use BackedEnum;
 use Illuminate\Contracts\Validation\CompilableRules;
-use Illuminate\Contracts\Validation\DataAwareRule;
-use Illuminate\Contracts\Validation\ImplicitRule;
+use Illuminate\Contracts\Validation\InvokableRule;
 use Illuminate\Contracts\Validation\ParameterizedRule;
+use Illuminate\Contracts\Validation\Rule as RuleContract;
+use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Contracts\Validation\ValidatorAwareRule;
 use Illuminate\Support\Arr;
 use Illuminate\Validation\ConditionalRules;
@@ -28,27 +29,31 @@ use Illuminate\Validation\Rules\StringRule;
 use Illuminate\Validation\ValidationRuleParser;
 use ReflectionEnum;
 use ReflectionProperty;
+use Stringable;
 
 /** @internal */
 final class RuleReader
 {
     /**
      * The rules as [name, parameters, rule], parsed the way Laravel does, plus whether any need the
-     * server and whether any can make Laravel skip the rest, like exclude_if, Rule::when() or
-     * Rule::forEach().
+     * server, whether any can make Laravel skip the rest, like exclude_if, Rule::when() or
+     * Rule::forEach(), the rule objects and closures left to the server unread, and whether any
+     * wraps rules that can't be read here, like Rule::when() or str('required_if:type,business').
      *
      * @param  list<string>  $classes  The rule classes the app lists in config, read by their class name.
-     * @return array{list<array{string, list<mixed>, mixed}>, bool, bool}
+     * @return array{list<array{string, list<mixed>, mixed}>, bool, bool, list<object>, bool}
      */
     public static function read(mixed $rules, array $classes = []): array
     {
         $read = [];
         $server = false;
         $skips = false;
+        $unread = [];
+        $wraps = false;
 
         foreach (self::explode($rules) as $rule) {
-            $skips = $skips || $rule instanceof ConditionalRules || $rule instanceof ExcludeIf || $rule instanceof ExcludeUnless
-                || $rule instanceof CompilableRules;
+            $wraps = $wraps || $rule instanceof ConditionalRules || $rule instanceof CompilableRules || self::castsToAnyRule($rule);
+            $skips = $skips || $wraps || $rule instanceof ExcludeIf || $rule instanceof ExcludeUnless;
 
             // Only Laravel's own Rules\Enum goes to the browser, and only for a backed enum.
             if (is_object($rule) && $rule::class === Enum::class && ($parameters = self::enum($rule)) !== null) {
@@ -57,8 +62,9 @@ final class RuleReader
                 continue;
             }
 
-            // A rule class the app lists is read by its class name.
-            if (is_object($rule) && in_array($rule::class, $classes, true) && ! self::readsMore($rule)) {
+            // A rule class the app lists is read by its class name. Its browser half reads other
+            // fields with context.other(), but can't follow what a class does with the validator.
+            if (is_object($rule) && in_array($rule::class, $classes, true) && ! $rule instanceof ValidatorAwareRule) {
                 $read[] = [$rule::class, [], $rule];
 
                 continue;
@@ -67,6 +73,10 @@ final class RuleReader
             // ParameterizedRule objects, like Laravel 13's Rule::confirmed(), parse like strings.
             if (! is_string($rule) && ! is_array($rule) && ! $rule instanceof ParameterizedRule) {
                 $server = true;
+
+                if (is_object($rule)) {
+                    $unread[] = $rule;
+                }
 
                 continue;
             }
@@ -82,7 +92,7 @@ final class RuleReader
             }
         }
 
-        return [$read, $server, $skips];
+        return [$read, $server, $skips, $unread, $wraps];
     }
 
     private static function explode(mixed $rules): array
@@ -112,13 +122,16 @@ final class RuleReader
     }
 
     /**
-     * Whether Laravel runs the rule on empty fields, the way InvokableValidationRule::make() reads
-     * $implicit, or hands it the data or the validator. The browser can't follow those yet.
+     * Whether Laravel casts the object to a string that could be any rule, like str('nullable') or
+     * str('exclude_if:type,personal'). Laravel doesn't cast a rule class, a ParameterizedRule is
+     * read by its name, and what Laravel's own rule objects stand for is known. An anonymous class
+     * that extends one of them is named after it, and can cast to anything.
      */
-    private static function readsMore(object $rule): bool
+    private static function castsToAnyRule(mixed $rule): bool
     {
-        return $rule instanceof ImplicitRule || ($rule->implicit ?? false)
-            || $rule instanceof DataAwareRule || $rule instanceof ValidatorAwareRule;
+        return $rule instanceof Stringable && ! $rule instanceof ValidationRule && ! $rule instanceof RuleContract
+            && ! $rule instanceof InvokableRule && ! $rule instanceof ParameterizedRule
+            && (! str_starts_with($rule::class, 'Illuminate\\Validation\\') || str_contains($rule::class, '@anonymous'));
     }
 
     /**

@@ -180,7 +180,7 @@ class Color implements ValidationRule
 'background' => ['required', new Color],
 ```
 
-Laravel only learns a rule class's message when `validate()` calls `$fail()`,
+Laravel only learns a rule class's messages when `validate()` calls `$fail()`,
 and the class has no name for the browser to list its check under, so its PHP
 half gives both. With the message in a constant, it's still written once.
 
@@ -198,9 +198,9 @@ final class Color extends BrowserRule
         return 'color';
     }
 
-    public function message(): ?string
+    public function messages(): ?array
     {
-        return Rule::MESSAGE;
+        return [Rule::MESSAGE];
     }
 }
 ```
@@ -241,7 +241,9 @@ export const browserRules: RuleValidators = {
 ### Options
 
 When a rule class takes options, its PHP half gets the rule in its constructor
-and sends them as parameters. Say `new Color(alpha: false)` turns away colors
+and sends them as parameters. Anything else the rule holds, like a limit it
+read from config, reaches the browser the same way, as a parameter or filled
+into a message. Say `new Color(alpha: false)` turns away colors
 with an alpha channel, like `#ff000080`.
 
 ```php
@@ -253,6 +255,8 @@ public function __construct(public readonly bool $alpha = true) {}
 
 ```php
 // app/Browser/Color.php
+use CodeNyra\PrecognitionPlus\Schema\Field;
+
 public function __construct(private readonly Rule $rule) {}
 
 public function parameters(array $parameters, Field $field): ?array
@@ -273,6 +277,57 @@ export const color: RuleValidator = (value, rule) => {
   return pattern.test(value)
 }
 ```
+
+### More than one message
+
+A rule class that fails with different messages lists them all, by key. Say
+`new Color(alpha: false)` explains why it turns away `#ff000080`.
+
+```php
+// app/Rules/Color.php
+public const MESSAGES = [
+    'format' => 'The :attribute field must be a color like #ff0000.',
+    'alpha' => 'The :attribute field must be a color without transparency.',
+];
+
+// validate() fails with MESSAGES['alpha'] when $this->alpha is false and the color has 4 or 8 digits.
+```
+
+```php
+// app/Browser/Color.php
+public function messages(): ?array
+{
+    return Rule::MESSAGES;
+}
+```
+
+Returning `false` shows the first message, and returning a key shows that one.
+
+```ts
+// resources/js/rules/color.ts
+export const color: RuleValidator = (value, rule) => {
+  if (typeof value !== 'string') return askServer()
+  if (!/^#(?:(?:[0-9a-f]{3}){1,2}|(?:[0-9a-f]{4}){1,2})\n?$/i.test(value)) return false
+  return rule.params[0] !== 'opaque' || /^#(?:[0-9a-f]{3}){1,2}\n?$/i.test(value) || 'alpha'
+}
+```
+
+### Empty values
+
+Laravel skips a rule on an empty field, unless the rule is implicit, like a
+class with `public $implicit = true` or a rule from `Validator::extendImplicit()`.
+Such a rule only goes to the browser when its PHP half says the check handles
+empty values.
+
+```php
+public function runsOnEmpty(): bool
+{
+    return true;
+}
+```
+
+The check then also runs for a missing field, where `value` is `undefined`, and
+for an empty one, where it's `null`. Your PHP rule gets `null` for both.
 
 ## Turning off or replacing a built-in rule
 
@@ -296,13 +351,16 @@ A check gets the field's value, the rule and a context.
   empty field is `null`. Like Laravel, the browser skips the rule when the
   field is missing, or empty in a `nullable` field.
 - `rule.params` holds the parameters as strings, and `rule.message` the
-  message.
+  message `false` shows. A rule with more than one message also has
+  `rule.messages`, every message by key, the first one included.
 - `context.field` has the field's size type, like `numeric`, and whether it's
   nullable. `context.other(path)` reads another field, for Laravel rules that
-  name one, like `same:password`.
+  name one, like `same:password`, and for a rule class of yours that reads the
+  data with `DataAwareRule`. It reads it as your PHP rule would, trimmed and
+  with an empty field as `null`.
 
-Return `true` when the value passes and `false` when it fails. When you can't
-be sure, return `askServer()`, and the server decides. Throwing, or returning
+Return `true` when the value passes and `false` when it fails, or the key of
+the message to show for a rule with more than one. When you can't be sure, return `askServer()`, and the server decides. Throwing, or returning
 anything else, does the same. A check has to answer right away, so it can't
 wait for a request.
 
@@ -313,11 +371,13 @@ The browser shows the message Laravel would.
 - A named rule's message is Laravel's for that name, from `messages()`, your
   lang files or `Validator::extend()`'s third argument. A `Validator::replacer()`
   for the rule fills it in too. It runs without the request's data, so a
-  replacer that reads the data breaks the form's browser rules, and the error
-  is reported.
-- A rule class's message is the one its PHP half gives, unless `messages()` has
-  one under the class name or a key like `background.color`, which wins, as in
-  Laravel. If your rule translates its message, like
+  replacer that reads the data sees an empty form and can build a different
+  message than Laravel. If it throws, the form gets no browser rules and the
+  error is reported. Leave such a rule out of `config/precognition-plus.php`,
+  so it stays on the server.
+- A rule class's messages are the ones its PHP half gives, unless `messages()`
+  has one under the class name or a key like `background.color`, which replaces
+  them all, as in Laravel. If your rule translates its message, like
   `$fail('validation.color')->translate()`, return `__('validation.color')`.
 - A rule whose message uses `:input` stays on the server, since only the
   request has the value.
@@ -328,17 +388,71 @@ The field's other browser rules still run in the browser, while these stay on
 the server.
 
 - A rule whose PHP half returns `null` from `parameters()`, and a rule class
-  whose PHP half has no `name()` or `message()`.
+  whose PHP half has no `name()` or `messages()`.
 - Rules Laravel runs on empty fields, like `required_with`, `filled` or a rule
-  class with `$implicit = true`, apart from `required`, `accepted` and
-  `declined`.
-- Your own rules that read other fields, from `DataAwareRule`,
-  `ValidatorAwareRule` or `Validator::extendDependent()`.
+  class with `$implicit = true`, unless their PHP half says
+  [the check handles empty values](#empty-values). `required`, `accepted` and
+  `declined` always run in the browser.
+- Your own rules that get the validator, from `ValidatorAwareRule`, and those
+  from `Validator::extendDependent()`.
 - Parameters that aren't a list of strings, and messages with `:input`.
-- Everything in [what always goes to the server](rules.md#what-always-goes-to-the-server),
-  and fields named in `#[ServerOnly]`.
 
-Closures always run on the server.
+Everything in [what always goes to the server](rules.md#what-always-goes-to-the-server)
+stays there too, and a field named in `#[ServerOnly]` runs none of its rules
+in the browser. Closures always run on the server.
+
+## Answers from the server
+
+A field with a rule that stays on the server asks the server about it. When
+the field has a closure, a rule class of your own or a rule from
+`Validator::extend()`, it asks every time, since the browser can't know what
+your code reads. A rule class or extension you list for the browser counts
+too, whenever the field goes to the server. So does one of Laravel's rules
+that holds your code or other rules, like `Rule::anyOf()`,
+`Rule::requiredIf()` with a closure, `Rule::can()`, `unique` with a `where()`
+closure, or `Password`, `Rule::email()` or `File` with rules added by
+`rules()`. A field with `Rule::when()`, `Rule::forEach()` or a rule given
+through `str()` also asks every time, and none of its rules run in the
+browser, since [the browser can't tell which fields those read](rules.md).
+Laravel's other rules, like `unique`, ask again only when the field changes.
+That goes for one with your own `Validator::replacer()` too, so a replacer
+that reads other fields can leave an older message showing after they
+change.
+
+When what your code says about a field only changes with the field's value,
+name the field in `#[BrowserCache]` on the FormRequest. Its answers are then
+reused, like `unique`'s, whenever the field holds the value the server last
+answered for.
+
+```php
+// app/Http/Requests/StoreUserRequest.php
+use CodeNyra\PrecognitionPlus\BrowserCache;
+
+#[BrowserCache('username')]
+class StoreUserRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return ['username' => ['required', new UsernameAvailable]];
+    }
+}
+```
+
+Like `#[ServerOnly]`, it takes several names or an array, can be repeated,
+works on a parent class or a trait, and covers the fields nested under a name.
+A `*` matches any part of a name, dots included, so `*.city` covers
+`billing.address.city` too.
+
+Leave a field out when its code reads other fields, since its answer would
+then be kept after they change. That includes the rules inside one of
+Laravel's rules that the browser can't see into, like `different:email` in
+`Password::min(8)->rules([...])`. Leave it out too when its code reads the
+signed in user, saved data or the time, unless an answer that's kept like
+`unique`'s is good enough. Rules the browser can read still count, so a field
+with `same:email` or a date that stays on the server, like `after:now`, asks
+every time even when it's named. When a class only compares the value with
+other fields, give it a browser half instead, which reads them with
+`context.other()`, and it runs in the browser.
 
 ## Keeping both halves in step
 
