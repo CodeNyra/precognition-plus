@@ -22,7 +22,7 @@ changed file across while you work.
 | File in `files/` | What |
 |---|---|
 | `app/Http/Requests/SignupRequest.php` | The form's rules, one field of each kind. |
-| `app/Rules/ValidInviteCode.php` | A Rule object, so its field always asks the server. |
+| `app/Rules/ValidInviteCode.php` | A Rule object, so its field asks the server. The form names it in `#[BrowserCache]`, so an answer is reused while the code stays the same. |
 | `routes/web.php` | The page, and the route that saves a signup. |
 | `resources/js/Pages/Signup.vue` | The form, a stock `useForm('post', '/signup')`. With `?compact` it shows four fields and how many requests went to the server. |
 | `resources/js/app.js` | `setupPrecognitionPlus()`, plus the on/off switch. |

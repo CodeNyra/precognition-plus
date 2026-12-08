@@ -4,9 +4,13 @@ namespace App\Http\Requests;
 
 use App\Rules\ValidInviteCode;
 use Closure;
+use CodeNyra\PrecognitionPlus\BrowserCache;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
+// The username closure and ValidInviteCode only read the field's own value, so the browser can
+// reuse their answers like unique's while the value stays the same.
+#[BrowserCache(['username', 'invite'])]
 class SignupRequest extends FormRequest
 {
     public function rules(): array
