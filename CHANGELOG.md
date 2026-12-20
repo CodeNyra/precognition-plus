@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 (2026-12-20)
 
 - The browser only reuses a server answer that passed. A value the server
   failed is sent again with every check of the form, since a failure can go
