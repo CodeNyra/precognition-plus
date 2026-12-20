@@ -6,7 +6,7 @@ use Attribute;
 use Illuminate\Support\Arr;
 
 /**
- * Lets the browser reuse the server's answer for the named fields, and the fields nested under
+ * Lets the browser reuse the server's pass for the named fields, and the fields nested under
  * them, while their values don't change, even though their rules run the app's own code. A *
  * matches any key.
  */

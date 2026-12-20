@@ -201,6 +201,29 @@ it('reports errors while building the rules and still responds like Laravel', fu
     Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === 'Asked twice.');
 });
 
+it("reports an error from reading Laravel's validator and still responds like Laravel", function () {
+    Exceptions::fake();
+
+    // What a Laravel release that renames the validator's properties would do.
+    $package = new class extends PrecognitionPlus
+    {
+        protected static function reachedValidation(FormRequest $form): bool
+        {
+            throw new ErrorException('Undefined property: $messages');
+        }
+    };
+    $request = Request::create('/x', 'POST');
+    $request->attributes->set('precognitive', true);
+    $request->attributes->set(PrecognitionPlus::HEADER, new StoreUserRequest);
+    $response = new Response('', 204);
+
+    $package::build($request);
+    $package::attach($request, $response);
+
+    expect($response->getStatusCode())->toBe(204)->and($response->headers->has(PrecognitionPlus::HEADER))->toBeFalse();
+    Exceptions::assertReported(fn (ErrorException $e) => $e->getMessage() === 'Undefined property: $messages');
+});
+
 it('sends no rules to users who fail authorization', function () use ($precognitive) {
     $this->post('/users/7/transfer', ['title' => 'x'], $precognitive('title'))
         ->assertForbidden()

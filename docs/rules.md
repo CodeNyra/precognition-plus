@@ -31,8 +31,9 @@ server. That covers `true` or a list in a text rule, a fraction sent as a
 number rather than a string, a number with an exponent, text over 100,000
 characters, and a failing value that a rule running after it might throw on.
 
-A field that goes to the server on its own, like one with `unique`, reuses the
-server's last answer whenever it holds the value that answer was for. A field
+A field that goes to the server on its own, like one with `unique`, isn't sent
+again whenever it holds the value the server last passed. A value the server
+failed is sent again with every check, since that answer can go stale. A field
 whose rules read another field, like `required_if:is_company,true`, sends the
 whole check to the server instead, with every touched field, as plain
 Precognition does. Laravel only keeps the rules of the fields it's sent, and

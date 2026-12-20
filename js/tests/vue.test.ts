@@ -102,7 +102,8 @@ describe('stock Inertia useForm(method, url, data)', () => {
     form.validate('name')
     await vi.waitFor(() => expect(form.errors).toEqual({ email: 'The email has already been taken.', name: 'max failed' }))
 
-    expect(server.requests).toHaveLength(1)
+    // A failure isn't cached, so email is asked again, and name stays in the browser.
+    expect(server.requests.map((request) => request.only)).toEqual(['email', 'email'])
   })
 
   it('only asks the server about server fields that changed', async () => {
@@ -133,7 +134,8 @@ describe('stock Inertia useForm(method, url, data)', () => {
     form.validate('password')
     await vi.waitFor(() => expect(form.errors).toEqual({ email: 'The email has already been taken.', password: 'min failed' }))
 
-    expect(server.requests).toHaveLength(1)
+    // A failure isn't cached, so email is asked again, and password stays in the browser.
+    expect(server.requests.map((request) => request.only)).toEqual(['email', 'email'])
   })
 
   it('reports browser errors when the server accepts the rest', async () => {
@@ -256,10 +258,9 @@ describe('stock Inertia useForm(method, url, data)', () => {
       server.failWith({ vat: ['The vat has already been taken.'] })
       await check(data, ['vat', 'prefs.*'], shown)
       await check(data, ['vat'], shown)
-      await check(data, ['vat'], shown)
 
       expect(server.requests.map((request) => request.only)).toEqual(['vat', 'vat,prefs.*', 'vat'])
-      expect(shown).toEqual(Array(3).fill({ vat: ['The vat has already been taken.'] }))
+      expect(shown).toEqual(Array(2).fill({ vat: ['The vat has already been taken.'] }))
     })
 
     it("doesn't reuse an older answer after a check without a list of fields, or with only a * name", async () => {
@@ -351,7 +352,8 @@ describe('stock Inertia useForm(method, url, data)', () => {
     await late
     await check()
 
-    expect(requests).toEqual(['name with rules', 'email', 'email'])
+    // With the late pass cached, the last check would send nothing and show no error.
+    expect(requests).toEqual(['name with rules', 'email', 'email', 'email'])
     expect(shown).toEqual(Array(2).fill({ email: ['The email has already been taken.'] }))
   })
 
@@ -438,7 +440,7 @@ describe('stock Inertia useForm(method, url, data)', () => {
   })
 
   // An error bag with the keys 0, 1 and so on has no keys left in PHP's JSON.
-  it('shows and remembers the errors of a 422 that PHP wrote as a list, as for a field named 0', async () => {
+  it('shows the errors of a 422 that PHP wrote as a list, as for a field named 0', async () => {
     server = fakeServer({ 'post /rows': { 0: field([], { server: true }), name: field([['required']]) } })
     server.failWith({ 0: ['Taken.'] })
     const shown: unknown[] = []
@@ -449,7 +451,7 @@ describe('stock Inertia useForm(method, url, data)', () => {
     await check(['name', '0'])
 
     expect(shown).toEqual(Array(2).fill({ 0: ['Taken.'] }))
-    expect(server.requests.map((request) => request.only)).toEqual(['name', '0'])
+    expect(server.requests.map((request) => request.only)).toEqual(['name', '0', '0'])
   })
 
   it('fetches the rules again and drops remembered answers after forgetPrecognitionPlus()', async () => {
@@ -494,9 +496,39 @@ describe('stock Inertia useForm(method, url, data)', () => {
     ])
   })
 
+  it("asks the server again about a failure, since it may have gone stale", async () => {
+    // What PHP builds for Rule::requiredIf($this->type === 'business'), a server field that reads nothing else.
+    server = fakeServer({ 'post /accounts': { type: field([['required']]), vat: field([], { server: true }) } })
+    const check = (type: string) =>
+      client.post('/accounts', { type, vat: '' }, { validate: ['type', 'vat'] }).then(() => null, (error: HttpResponseError) => error.response.data.errors)
+    await client.post('/accounts', { type: 'business', vat: '' }, { validate: ['type'] })
+    server.failWith({ vat: ['The vat field is required.'] })
+    expect(await check('business')).toEqual({ vat: ['The vat field is required.'] })
+    server.failWith({})
+
+    expect(await check('personal')).toBeNull()
+    expect(server.requests.map((request) => request.only)).toEqual(['type', 'vat', 'vat'])
+  })
+
+  it('asks the server again when a value that failed comes back, like a name that was taken', async () => {
+    server = fakeServer({ 'post /accounts': { name: field([['required']], { server: true }) } })
+    const check = (name: string) =>
+      client.post('/accounts', { name }, { validate: ['name'] }).then(() => null, (error: HttpResponseError) => error.response.data.errors)
+    await check('free')
+    server.failWith({ name: ['The name has already been taken.'] })
+    expect(await check('abc')).toEqual({ name: ['The name has already been taken.'] })
+    server.failWith({})
+    expect(await check('')).toEqual({ name: ['required failed'] })
+
+    expect(await check('abc')).toBeNull()
+    // The pass free had went with the 422, so it asks again too.
+    expect(await check('free')).toBeNull()
+    expect(await check('free')).toBeNull()
+    expect(server.requests.map((request) => request.only)).toEqual(['name', 'name', 'name', 'name'])
+  })
+
   it('asks the server again when a field goes from null to missing', async () => {
     server = fakeServer({ 'post /bio': { bio: field([], { server: true }) } })
-    server.failWith({ bio: ['The bio field must have a value.'] })
     await client.post('/bio', { bio: null }, { validate: ['bio'] }).catch(() => null)
     await client.post('/bio', { bio: null }, { validate: ['bio'] }).catch(() => null)
     await client.post('/bio', {}, { validate: ['bio'] }).catch(() => null)
@@ -794,14 +826,14 @@ describe('stock Inertia useForm(method, url, data)', () => {
     errors = {}
     await client.post('/odd', {}, config as never).catch(() => null)
 
-    // The second answer comes from the cache.
-    expect(server.requests).toHaveLength(1)
+    // A failure isn't cached, so the second check asks again.
+    expect(server.requests).toHaveLength(2)
     expect(Object.hasOwn(errors, '__proto__')).toBe(true)
 
     // Data with a key named __proto__ goes to the server every time, and keeps its errors too.
     errors = {}
     await client.post('/odd', JSON.parse('{"__proto__": "x"}'), config as never).catch(() => null)
-    expect(server.requests).toHaveLength(2)
+    expect(server.requests).toHaveLength(3)
     expect(Object.hasOwn(errors, '__proto__')).toBe(true)
   })
 
@@ -897,7 +929,7 @@ describe('stock Inertia useForm(method, url, data)', () => {
     expect(asked).toEqual([true, true])
   })
 
-  it('only remembers a 422 for a single field, since a rule can fail another field by name', async () => {
+  it("doesn't remember the error a rule gave another field by name", async () => {
     // a's rule fails b while a is x, like $fail('b', ...) in a closure, so a asks every time.
     const rules = { a: field([], { server: true, fresh: true }), b: field([], { server: true }) }
     const sent: string[] = []
@@ -1111,7 +1143,8 @@ describe('stock Inertia useForm(method, url, data)', () => {
     await check('expired', ['code', 'username'])
     await check('open', ['code', 'username'])
 
-    expect(sent).toEqual(['code', 'code,username', 'username'])
+    // A 422 drops the pass code had before, so both go again.
+    expect(sent).toEqual(['code', 'code,username', 'code,username'])
     expect(shown.at(-1)).toEqual({ username: ['Taken.'] })
   })
 

@@ -4,14 +4,17 @@
 
 - A form's first validation waits for the server, since its response brings
   the rules.
-- A server answer is reused whenever the field holds the value it was given
-  for, until the server answers for another value or an Inertia visit that
-  isn't a poll, a partial reload or a prefetch. So a `unique` field doesn't see
-  a row added meanwhile until it changes, and a submit sent some other way,
-  like with `useHttp()`, can leave a stale answer. Call
+- A value the server passed isn't sent again whenever the field holds it,
+  until the server answers for another value or an Inertia visit that isn't a
+  poll, a partial reload or a prefetch. So a `unique` field that passed doesn't
+  see a row added meanwhile until it changes, and a submit sent some other
+  way, like with `useHttp()`, can leave a stale pass. Call
   `forgetPrecognitionPlus()` after such a submit to drop every form's rules and
-  answers. A field that goes to the server asks it every time when its rules
-  read another field. So does one whose rules hold your code, like a closure,
+  passes. A value the server failed is sent again with every check of the
+  form, so an error that no longer holds, like for a name that's free again,
+  goes with the next check. A field that goes to the server asks it every
+  time when its rules read another field, pass or not. So does one whose
+  rules hold your code, like a closure,
   a rule class of your own or a rule from `Validator::extend()`, unless
   [`#[BrowserCache]`](custom-rules.md#answers-from-the-server) names it
   because that code only reads its value. While such a field is touched and passes
@@ -35,9 +38,6 @@
   an error for a value that was fixed meanwhile stays until the field changes
   again. Plain Precognition does the same when the two answers arrive out of
   order.
-- A 422 that comes before validation, like from `failedAuthorization()` or
-  middleware, is taken for the field's own answer when its errors name only
-  the one field the check asked about. It's kept like any other answer.
 - When a rule class fails another field by name, that error only shows after
   a check that sends the class's field, and goes with the next check that
   doesn't, like one where that field fails a browser rule. When the failed
@@ -48,9 +48,9 @@
   only, and so are messages that `messages()` or `attributes()` build from the
   input. A value from the input passed to one of Laravel's rules, like
   `Rule::requiredIf($this->type === 'business')` or
-  `unique('users')->where('team_id', $this->team_id)`, also keeps its server
-  answer like any other. Use rules like `required_if`, or a closure,
-  instead. Rules chosen from saved data, like a value an earlier step stored,
+  `unique('users')->where('team_id', $this->team_id)`, also keeps a pass like
+  any other, so a field that passed can go on showing no error after that
+  value changes. Use rules like `required_if`, or a closure, instead. Rules chosen from saved data, like a value an earlier step stored,
   are kept until an Inertia visit, so call `forgetPrecognitionPlus()` after
   that save. Polls and partial reloads keep them too, so when a poll brings new
   choices, like the members a `Rule::in()` list is built from, call it in the

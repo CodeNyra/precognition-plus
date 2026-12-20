@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The browser only reuses a server answer that passed. A value the server
+  failed is sent again with every check of the form, since a failure can go
+  stale and would then turn away a value Laravel takes. Before, a name that
+  was taken and is free again went on showing as taken, and so did a field
+  that `Rule::requiredIf($this->type === 'business')` no longer requires.
+  While a field shows a server error, every check of the form sends that
+  field.
+- An error while reading Laravel's validator is reported and the form works
+  as plain Precognition. Before, it could replace Laravel's response to the
+  form's first check.
+
 ## 0.3.2 (2026-12-08)
 
 Many more regex rules run in the browser, including Unicode ones like a full

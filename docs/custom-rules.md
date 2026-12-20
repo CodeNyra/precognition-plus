@@ -420,9 +420,9 @@ that reads other fields can leave an older message showing after they
 change.
 
 When what your code says about a field only changes with the field's value,
-name the field in `#[BrowserCache]` on the FormRequest. Its answers are then
+name the field in `#[BrowserCache]` on the FormRequest. A pass is then
 reused, like `unique`'s, whenever the field holds the value the server last
-answered for.
+passed. A failure is asked again with every check.
 
 ```php
 // app/Http/Requests/StoreUserRequest.php
@@ -443,11 +443,11 @@ works on a parent class or a trait, and covers the fields nested under a name.
 A `*` matches any part of a name, dots included, so `*.city` covers
 `billing.address.city` too.
 
-Leave a field out when its code reads other fields, since its answer would
+Leave a field out when its code reads other fields, since its pass would
 then be kept after they change. That includes the rules inside one of
 Laravel's rules that the browser can't see into, like `different:email` in
 `Password::min(8)->rules([...])`. Leave it out too when its code reads the
-signed in user, saved data or the time, unless an answer that's kept like
+signed in user, saved data or the time, unless a pass that's kept like
 `unique`'s is good enough. Rules the browser can read still count, so a field
 with `same:email` or a date that stays on the server, like `after:now`, asks
 every time even when it's named. When a class only compares the value with

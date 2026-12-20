@@ -9,7 +9,7 @@ use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
 // The username closure and ValidInviteCode only read the field's own value, so the browser can
-// reuse their answers like unique's while the value stays the same.
+// reuse a pass like unique's while the value stays the same.
 #[BrowserCache(['username', 'invite'])]
 class SignupRequest extends FormRequest
 {

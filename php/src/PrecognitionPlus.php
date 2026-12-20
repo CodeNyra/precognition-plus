@@ -41,12 +41,18 @@ class PrecognitionPlus
     {
         $form = $request->attributes->get(static::HEADER);
 
-        if ($form instanceof FormRequest
-            && ! $request->attributes->has(self::RULES)
-            && $request->isPrecognitive()
-            && config('precognition-plus.enabled')
-            && static::reachedValidation($form)) {
-            $request->attributes->set(self::RULES, static::schema($form));
+        // This runs while Laravel's own response or exception is on its way out, so nothing thrown
+        // here may replace it. The form then works as plain Precognition.
+        try {
+            if ($form instanceof FormRequest
+                && ! $request->attributes->has(self::RULES)
+                && $request->isPrecognitive()
+                && config('precognition-plus.enabled')
+                && static::reachedValidation($form)) {
+                $request->attributes->set(self::RULES, static::schema($form));
+            }
+        } catch (Throwable $e) {
+            report($e);
         }
     }
 

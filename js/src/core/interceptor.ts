@@ -30,7 +30,8 @@ export function forgetPrecognitionPlus(): void {
 export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}): () => void {
   const validators = withAppRules(options.rules)
   let schemas = new Map<string, ValidationSchema | null>()
-  let cache = new Map<string, { value: string; errors: Errors }>()
+  // The value each field last passed the server with.
+  let cache = new Map<string, string>()
   // When each key's date rules go stale.
   let deadlines = new Map<string, { sent: Clock; ms: number }>()
   const inflight = new Map<string, AbortController>()
@@ -74,7 +75,7 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
   globalThis.document?.addEventListener('inertia:finish', visited)
   forgetInstalled = forget
 
-  // A cached answer holds while the field keeps its value. Values are tagged with their type, so a
+  // A cached pass holds while the field keeps its value. Values are tagged with their type, so a
   // missing value, null and an object never look the same.
   const tagged = (value: unknown): unknown => {
     if (value === null) return ['null']
@@ -91,13 +92,13 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
   // holds. Names with a * or an escaped dot don't, since they don't name a single value.
   const cacheable = (schema: ValidationSchema, entry: string) =>
     hasOwn(schema, entry) && !/[*\\]/.test(entry) && !schema[entry].fresh && !schema[entry].depends?.length
-  // A field isn't cached when its value serializes to over 10,000 characters, so it goes to the
-  // server every time.
-  const remember = (since: number, turn: number, key: string, values: Map<string, string>, server: Errors) => {
+  // Only a pass is cached. A failure can go stale, like a name that was taken and is free again,
+  // and showing it would turn away a value Laravel takes. A field isn't cached when its value
+  // serializes to over 10,000 characters, so it goes to the server every time.
+  const remember = (since: number, turn: number, key: string, values: Map<string, string>) => {
     if (since !== generation || latest.get(key) !== turn) return
     for (const [entry, value] of values) {
-      if (value.length > 10_000) continue
-      cache.set(`${key} ${entry}`, { value, errors: hasOwn(server, entry) ? { [entry]: server[entry] } : {} })
+      if (value.length <= 10_000) cache.set(`${key} ${entry}`, value)
     }
   }
 
@@ -195,7 +196,7 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         const first = received(data, hasQuery(url))
         const copy = first?.data
         const sent = now()
-        const learn = (response: HttpResponse, server: Errors | null = {}) => {
+        const learn = (response: HttpResponse, passed = true) => {
           if (since !== generation) return
           const learned = rulesIn(response)
           // A 422 without rules that isn't about the fields sent came before the FormRequest, like from
@@ -206,9 +207,9 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
           schemas.set(key, learned)
           const expires = Object.values(learned ?? {}).flatMap((field) => (typeof field.expires === 'number' ? [field.expires] : []))
           if (expires.length) deadlines.set(key, { sent, ms: Math.min(...expires) * 1000 })
-          // Only an answer about a single field sent is kept, since the server answered the others too.
-          if (first === null || learned === null || server === null || touched.length !== 1 || !cacheable(learned, touched[0])) return
-          remember(since, turn, key, new Map([[touched[0], valueOf(copy, touched[0])]]), server)
+          // Only the pass of a single field sent is kept, since the server answered the others too.
+          if (first === null || learned === null || !passed || touched.length !== 1 || !cacheable(learned, touched[0])) return
+          remember(since, turn, key, new Map([[touched[0], valueOf(copy, touched[0])]]))
         }
 
         // The server turns a pass into a 200 with the rules. An app's onPrecognitionSuccess can
@@ -236,7 +237,7 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
             return succeed(config, { ...response, status: 204, data: '' })
           },
           onValidationError: (response, error) => {
-            learn(response, answers(response, touched))
+            learn(response, false)
             return config.onValidationError ? config.onValidationError(response, error) : Promise.reject(error)
           },
         })
@@ -248,7 +249,6 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
 
       // No prototype, so a field named __proto__ keeps its errors.
       const local: Errors = Object.create(null)
-      const kept: Errors = Object.create(null)
       const send: string[] = []
       const values = new Map<string, string>()
       const sent = received(data, hasQuery(url))
@@ -271,17 +271,14 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         if (sent === null || !cacheable(schema, entry)) return whole()
 
         const value = valueOf(sent.data, entry)
-        const cached = cache.get(`${key} ${entry}`)
 
-        if (cached?.value === value) {
-          Object.assign(kept, cached.errors)
-        } else {
+        if (cache.get(`${key} ${entry}`) !== value) {
           send.push(entry)
           values.set(entry, value)
         }
       }
 
-      const errors = (server: Errors = {}) => ({ ...kept, ...server, ...local })
+      const errors = (server: Errors = {}) => ({ ...server, ...local })
 
       if (send.length === 0) {
         return () => answer(cancellable(config), errors())
@@ -297,7 +294,7 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         ...config,
         only: send,
         onPrecognitionSuccess: (response) => {
-          remember(since, turn, key, values, {})
+          remember(since, turn, key, values)
           const all = errors()
           failed = Object.keys(all).length > 0
           if (!failed) return config.onPrecognitionSuccess?.(response) ?? response
@@ -306,8 +303,8 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         },
         onSuccess: (response) => (failed ? response : (config.onSuccess?.(response) ?? response)),
         onValidationError: (response) => {
-          const server = answers(response, send)
-          if (server) remember(since, turn, key, values, server)
+          // The pass of an older value goes too, so the field asks again when it comes back.
+          for (const entry of send) cache.delete(`${key} ${entry}`)
           return fail(config, errors(errorsIn(response) ?? {}), response)
         },
       }).then((value) => (failed ? result : value))
@@ -371,14 +368,6 @@ function concerns(response: HttpResponse, sent: string[]): boolean {
   const patterns = sent.map((entry) => entry.split('\\.').join('.').split('.'))
   const covers = (pattern: string[], name: string[]) => pattern.length === name.length && pattern.every((part, i) => part === '*' || part === name[i])
   return names.length > 0 && names.every((name) => patterns.some((pattern) => covers(pattern, name)))
-}
-
-// The errors of a 422 whose answers can be remembered. With more than one field sent, a rule of one
-// can fail another by name, and the 422 can come before all their rules ran, like from
-// failedAuthorization() throwing for one of them, so only a 422 about the single field sent counts.
-function answers(response: HttpResponse, sent: string[]): Errors | null {
-  const names = Object.keys(errorsIn(response) ?? {})
-  return sent.length === 1 && names.length === 1 && names[0] === sent[0] ? errorsIn(response) : null
 }
 
 function fail(config: Config, errors: Errors, base?: HttpResponse): unknown {
