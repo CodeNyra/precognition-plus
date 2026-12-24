@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+- When `rules()`, `messages()` or `attributes()` read the input, like
+  `$this->type === 'business'`, a field that fails in the browser fetches the
+  rules again and shows the server's answer. Before, the browser kept the
+  rules of the form's first request, and went on requiring a field that
+  Laravel no longer required once the other value changed.
+- A FormRequest that changes its input in `authorize()` or `rules()`, like with
+  `merge()`, gets no rules, as one with `prepareForValidation()`. Before, the
+  browser checked the input as it was typed, so it could turn away a phone
+  number that `rules()` strips to its digits.
+- Fields that `TrimStrings` skips go to the server, and so does nearly every field
+  when the app has turned off `TrimStrings` or `ConvertEmptyStringsToNull`. Before,
+  the browser trimmed them all the same, and could turn away an empty text
+  that Laravel takes.
+- Requests with other `headers` in their config, like a tenant's id, keep their
+  own rules and remembered answers. Before, they shared them by URL.
+- A check only cancels the ones with the same `fingerprint` in their config, and
+  `fingerprint: null` cancels none, as in plain Precognition. Such a check
+  gets its `timeout` again.
+- When another origin's CORS settings don't allow the `Precognition-Rules`
+  header, the first check is sent again without it and the form works as plain
+  Precognition. Before, the check failed.
+- Of the rule objects the browser leaves to the server, only `Rule::unique()`,
+  `Rule::exists()`, `Password`, `Rule::email()` and `File` keep a pass, and only
+  without closures or rules of your own in them. Any other one asks the server
+  every time, which now includes `Rule::requiredIf()` with a value, like
+  `Rule::requiredIf($this->type === 'business')`.
+- The browser no longer fetches the rules again at midnight for date
+  comparisons, and they no longer stay on the server around a clock change.
+  Since only a pass is trusted there, an older date never turned away one that
+  Laravel takes. A form left open past midnight can let through a date that
+  Laravel turns away on submit.
+
 ## 0.3.3 (2026-12-20)
 
 - The browser only reuses a server answer that passed. A value the server

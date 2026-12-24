@@ -20,14 +20,18 @@
   because that code only reads its value. While such a field is touched and passes
   its browser rules, every check of the form goes to the server as plain
   Precognition, a check of another field included.
-- Forms that send to the same method and URL share their rules and remembered
-  answers, and a check from one cancels the other's pending check, even when
-  `fingerprintRequestsUsing()` gives them fingerprints of their own. Only a
-  check with a `signal` of its own is left alone, so its answer can arrive
-  after a newer check's and show until the next check. A check with
-  `fingerprint: null` gets no `timeout` from laravel-precognition's fetch
-  client, which only times out a request that nothing else can cancel. With
-  the axios adapter the timeout still applies.
+- Forms that send to the same method and URL, with the same `headers` in their
+  config, share their rules and remembered answers. A check from one cancels
+  the other's pending check, as in plain Precognition, unless their config
+  gives each a `fingerprint` of its own. The browser can't see fingerprints
+  from `fingerprintRequestsUsing()`, so forms that only differ by those still
+  cancel each other's checks. A check with a `signal` of its own or with
+  `fingerprint: null` is left alone, so its answer can arrive after a newer
+  check's and show until the next check.
+- Headers set outside a check's config, like axios defaults, aren't seen. When
+  one that your rules depend on changes, like a tenant's id, call
+  `forgetPrecognitionPlus()`. A header in the config that's different every
+  time, like a request id, makes every check fetch the rules.
 - A check with a `*` in a name, like `validate('items.*.sku')`, goes to the
   server as plain Precognition, with every touched field. laravel-precognition then
   keeps the names it stood for at that moment, like `items.0.sku`, as touched.
@@ -43,27 +47,39 @@
   doesn't, like one where that field fails a browser rule. When the failed
   field also fails a rule of its own, the form may show that rule's message
   where Laravel shows the class's, or the other way round.
-- Rules chosen in PHP from other input, like
-  `$this->input('type') === 'business'`, are learned from the first request
-  only, and so are messages that `messages()` or `attributes()` build from the
-  input. A value from the input passed to one of Laravel's rules, like
-  `Rule::requiredIf($this->type === 'business')` or
-  `unique('users')->where('team_id', $this->team_id)`, also keeps a pass like
+- When `rules()`, `messages()` or `attributes()` read the input, like
+  `$this->input('type') === 'business'`, the browser has the rules for the
+  input of the request that fetched them. When a field fails by such rules, it
+  fetches them again and shows what the server answers, so while a field of
+  that form fails, every check is a request. A field that passes by them shows
+  no error, even when the rules have changed since, until the submit or
+  until the rules are fetched again. Use rules like `required_if` instead to
+  have the browser follow the other field. `$this->user` counts as reading the
+  input too, since Laravel looks there before the route, while
+  `$this->route('user')` doesn't. What's read with `$this->get()` or
+  `$this->request` goes unnoticed, so read it with `input()`.
+- A value from the input passed to a rule like
+  `Rule::unique('users')->where('team_id', $this->team_id)` keeps a pass like
   any other, so a field that passed can go on showing no error after that
-  value changes. Use rules like `required_if`, or a closure, instead. Rules chosen from saved data, like a value an earlier step stored,
+  value changes. Use a closure instead.
+- Rules chosen from saved data, like a value an earlier step stored,
   are kept until an Inertia visit, so call `forgetPrecognitionPlus()` after
   that save. Polls and partial reloads keep them too, so when a poll brings new
   choices, like the members a `Rule::in()` list is built from, call it in the
   poll's `onFinish`.
 - A rule parameter built from the clock, like `'max:'.date('Y')`, keeps its
   value until the form fetches its rules again, after an Inertia visit or a
-  submit. Only date comparisons against a date written as `YYYY-MM-DD` are
-  fetched again at midnight.
+  submit. A date comparison only trusts a pass, so in a form left open past
+  midnight the most it can do is let through a date that the submit turns away.
 - A FormRequest gets no rules if it overrides a method that changes its input
   or validation, like `prepareForValidation()`, `validationData()` or `all()`,
   or if it has `validator()`, `withValidator()`, `after()` or
   `$stopOnFirstFailure`, or fails on unknown fields, with Laravel 13's
-  `#[FailOnUnknownFields]` or `FormRequest::failOnUnknownFields()`. Overriding
+  `#[FailOnUnknownFields]` or `FormRequest::failOnUnknownFields()`. It gets
+  none either when `authorize()` or `rules()` changes the input, like with
+  `merge()`. A change in `authorize()` is only noticed when it makes a
+  difference to the request that asks for the rules, so make it in
+  `prepareForValidation()`. Overriding
   `messages()`, `attributes()`,
   `passedValidation()`, `failedValidation()`, `failedAuthorization()` or the
   constructor is fine. Replacing Laravel's validator factory or resolver turns
@@ -77,11 +93,14 @@
   server answers for an empty form, as with plain Precognition. While the data
   holds one, every check goes to the server and no answer is remembered. The
   same goes for data nested 512 levels deep or more.
-- The browser assumes Laravel's default `TrimStrings` and
-  `ConvertEmptyStringsToNull`, PHP's 8 MB `post_max_size`, and
-  laravel-precognition's own HTTP client. It doesn't know about middleware of
-  your own that changes the input, or client settings like axios interceptors,
-  `withSerializer()` and `useHttpClient()`.
+- The browser cleans text the way `TrimStrings` and
+  `ConvertEmptyStringsToNull` do by default. A field they treat some other way
+  goes to the server every time, like one named in `TrimStrings::except()`, or
+  nearly every field when the app has turned either of them off.
+- The browser assumes PHP's 8 MB `post_max_size` and laravel-precognition's own
+  HTTP client. It doesn't know about middleware of your own that changes the
+  input, or client settings like axios interceptors, `withSerializer()` and
+  `useHttpClient()`.
 - The browser checks a field's browser rules before its server rules. So when
   a browser rule fails and an earlier server rule fails too, like `unique` or a
   rule whose message uses `:input`, the browser shows its own rule's message,
@@ -101,8 +120,9 @@
   validated on its own, since `Precognition-Validate-Only` can't carry it.
 - Monitoring that watches responses sees a form's first request as a `200`
   with a body instead of a `204`.
-- Every request with `Precognition-Rules: 2` builds the rules, so rate limit
-  precognitive requests like any others.
+- Every request with `Precognition-Rules: 2` builds the rules, which runs
+  `rules()`, `messages()` and `attributes()` a second time, queries included. So
+  rate limit precognitive requests like any others.
 
 ## Troubleshooting
 
@@ -115,7 +135,7 @@ and its response the same header and a `rules` object.
 | `Precognition-Rules: true` instead of `2` | The npm package is older than the Composer one. Update both. |
 | The header, but no `rules` | The route uses `HandlePrecognitiveRequests` and a FormRequest, `PRECOGNITION_PLUS_ENABLED` isn't `false`, and none of the limitations above turns its rules off. Errors while building them go to your log. |
 | A `403`, a redirect or a `500` | Only `204` and `422` responses get rules, so fix what Laravel returned first. |
-| A CORS error, or rules the browser ignores on another origin | Add `Precognition-Rules` to `allowed_headers` and `exposed_headers` in `config/cors.php`. |
+| A CORS error for a form's first request, or rules the browser ignores, on another origin | The form works as plain Precognition. To get its rules, add `Precognition-Rules` to `allowed_headers` and `exposed_headers` in `config/cors.php`. |
 | A field always goes to the server | See [the rules](rules.md) for what always goes to the server. |
 
 Report a problem on

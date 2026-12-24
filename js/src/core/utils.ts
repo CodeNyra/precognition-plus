@@ -62,6 +62,7 @@ export function phpText(value: unknown): string | undefined {
   return Number.isInteger(value) && (value as number) > -(2 ** 63) && (value as number) < 2 ** 63 ? String(value) : undefined
 }
 
+// The fields TrimStrings skips by default. Keep in step with php/src/Support/InputCleaning.php.
 const UNTRIMMED = new Set(['current_password', 'password', 'password_confirmation'])
 
 // What TrimStrings (Str::trim) strips from both ends. That's whitespace, NUL, U+0085 and Str::INVISIBLE_CHARACTERS.

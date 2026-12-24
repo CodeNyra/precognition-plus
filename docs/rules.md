@@ -55,6 +55,8 @@ those read.
   all date comparisons in a field whose `date_format` isn't `Y-m-d`;
 - rules whose message shows the value with `:input`, and rules with your own
   replacer or check from `Validator::replacer()` or `Validator::extend()`;
+- fields whose text the app doesn't clean the way Laravel does by default, like
+  ones named in `TrimStrings::except()`;
 - fields with an escaped dot in their name, like `a\.b`, and fields that
   aren't in the FormRequest.
 
@@ -143,23 +145,11 @@ Any other way of writing the value, like `2031-02-03 10:00`, goes to the
 server, and so does a comparison against a date written any other way, like
 `today`, `tomorrow` or `2031-02-03 00:00:00`.
 
-A date built from the clock is only right until midnight in the app's
-timezone, so a minute before then the browser fetches the rules again. In that
-last minute the comparison stays on the server and every check fetches the
-rules, so the next day's date comes with the first check after midnight. So
-build the date in the app's timezone. One from another zone, like
-`now($user->timezone)`, moves on at another midnight, so write it with the
-start of the day, like `->startOfDay()->toDateTimeString()`. Laravel compares
-against that as against the date alone, and the field asks the server with
-every check. Rules fetched shortly before the clocks go back, within two hours
-in most zones, keep the comparison on the server too, and so do rules fetched
-on a day when the clocks change around midnight in a way that hides when the
-date does, like the night they go back in Havana. A day the clocks skipped,
-like 2011-12-30 in Apia, stays on the server with the day after it, since
-Laravel reads it as the next day.
-
-A date computed in `rules()` can also change for other reasons, so the browser
-only trusts a pass and leaves a failing date to the server. A comparison
+A date your rules compute can change while the form is open, like one built
+from the clock does at midnight. So the browser only trusts a pass and leaves a
+failing date to the server. It never turns away a date Laravel takes, but in a
+form left open past midnight it can let one through that Laravel turns away on
+submit. A comparison
 against a date that stays on the server, like `after:today` or `after:now`,
 makes the field ask the server every time, since its answer can change without
 the value changing. So does one against another field, like `before:end_date`.
@@ -178,5 +168,5 @@ Anyone past a FormRequest's `authorize()` gets each field's name and size type,
 like `numeric` or `file`, whether it's nullable, has `sometimes` or has server
 rules, its browser rules with their parameters and messages, the names of the
 fields its server rules read, whether the server's answer can be reused, and
-how many seconds its date rules last. Server rules and their parameters aren't
+whether the rules were built from the input. Server rules and their parameters aren't
 sent, and neither are the rules of fields named in `#[ServerOnly]`.

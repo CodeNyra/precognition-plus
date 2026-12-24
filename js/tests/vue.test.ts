@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { Form, useForm } from '@inertiajs/vue3'
-import { client, HttpCancelledError, HttpResponseError } from 'laravel-precognition'
+import { client, HttpCancelledError, HttpNetworkError, HttpResponseError } from 'laravel-precognition'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick } from 'vue'
 import { forgetPrecognitionPlus, type RuleValidator, setupPrecognitionPlus } from '../src'
@@ -89,6 +89,33 @@ describe('stock Inertia useForm(method, url, data)', () => {
     await vi.waitFor(() => expect(asked).toHaveLength(2))
 
     expect(asked).toEqual(['2', undefined])
+  })
+
+  it("asks again without the rules header when another origin's CORS settings turn it away", async () => {
+    const asked: unknown[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        asked.push(config.headers?.['Precognition-Rules'])
+        // The browser fails the request before it's sent, which looks like a network error.
+        if (config.headers?.['Precognition-Rules']) throw new HttpNetworkError('Failed to fetch')
+        return { status: 204, data: '', headers: { precognition: 'true', 'precognition-success': 'true' } }
+      },
+    })
+    const form = precognitive()
+    form.name = 'Taylor'
+    form.validate('name')
+    await vi.waitFor(() => expect(form.valid('name')).toBe(true))
+    form.name = 'Otwell'
+    form.validate('name')
+    await vi.waitFor(() => expect(asked).toHaveLength(3))
+
+    expect(asked).toEqual(['2', undefined, undefined])
+  })
+
+  it('still rejects with a network error when the server is out of reach', async () => {
+    client.useHttpClient({ request: () => Promise.reject(new HttpNetworkError('Failed to fetch')) })
+
+    await expect(client.post('/users', blank(), { validate: ['name'] })).rejects.toThrow(HttpNetworkError)
   })
 
   it('picks up the rules from a failing first request', async () => {
@@ -289,6 +316,47 @@ describe('stock Inertia useForm(method, url, data)', () => {
     })
   })
 
+  describe('rules that vary with the input', () => {
+    // Like 'vat' => [$this->type === 'business' ? 'required' : 'nullable'].
+    const rulesFor = (type: string) => ({
+      'post /companies': {
+        type: field([['required']], { varies: true }),
+        vat: field(type === 'business' ? [['required'], ['max', ['5']]] : [['max', ['5']]], { nullable: type !== 'business', varies: true }),
+      },
+    })
+    const shown: unknown[] = []
+    const check = (data: { type: string; vat: string }) =>
+      client.post('/companies', data, { validate: ['type', 'vat'], onValidationError: (response) => void shown.push(response.data.errors) })
+
+    it("fetches the rules again when a field fails here, and doesn't show an error Laravel wouldn't", async () => {
+      const rules = rulesFor('business')
+      server = fakeServer(rules)
+      shown.length = 0
+      await check({ type: 'business', vat: 'X1' })
+      await check({ type: 'business', vat: 'X2' })
+      expect(server.requests).toHaveLength(1)
+
+      Object.assign(rules, rulesFor('personal'))
+      await check({ type: 'personal', vat: '' })
+      expect(shown).toEqual([])
+      expect(server.requests).toEqual(Array(2).fill({ method: 'post', url: '/companies', only: 'type,vat', rules: true }))
+
+      // The new rules let it through here.
+      await check({ type: 'personal', vat: '' })
+      expect(server.requests).toHaveLength(2)
+    })
+
+    it("shows the server's error when it fails there too", async () => {
+      server = fakeServer(rulesFor('business'))
+      shown.length = 0
+      await check({ type: 'business', vat: 'X1' })
+      server.failWith({ vat: ['The vat field is required.'] })
+      await check({ type: 'business', vat: '' })
+
+      expect(shown).toEqual([{ vat: ['The vat field is required.'] }])
+    })
+  })
+
   it("asks the server every time about a fresh field, since its answer can change on its own", async () => {
     server = fakeServer({ 'post /slots': { slot: field([], { server: true, fresh: true }) } })
     for (let i = 0; i < 3; i++) await client.post('/slots', { slot: 'a' }, { validate: ['slot'] }).catch(() => null)
@@ -298,30 +366,6 @@ describe('stock Inertia useForm(method, url, data)', () => {
       { method: 'post', url: '/slots', only: 'slot' },
       { method: 'post', url: '/slots', only: 'slot' },
     ])
-  })
-
-  it('fetches the rules again once a date in them goes stale', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
-    try {
-      server = fakeServer({
-        'post /trips': { starts: field([['after', ['2031-02-03']]], { expires: 60 }), note: field([], { server: true }) },
-      })
-      const check = (only: string) => client.post('/trips', { starts: '2031-02-04', note: 'x' }, { validate: [only] }).catch(() => null)
-      await check('starts')
-      await check('starts')
-      await check('note')
-      await check('note')
-      expect(server.requests).toHaveLength(2)
-
-      // Only the wall clock moves, as when a laptop sleeps.
-      vi.setSystemTime(Date.now() + 60_000)
-      await check('note')
-      await check('note')
-
-      expect(server.requests.slice(2)).toEqual([{ method: 'post', url: '/trips', only: 'note', rules: true }])
-    } finally {
-      vi.useRealTimers()
-    }
   })
 
   it("doesn't let the late answer of a check with a signal of its own replace a newer one", async () => {
@@ -355,50 +399,6 @@ describe('stock Inertia useForm(method, url, data)', () => {
     // With the late pass cached, the last check would send nothing and show no error.
     expect(requests).toEqual(['name with rules', 'email', 'email', 'email'])
     expect(shown).toEqual(Array(2).fill({ email: ['The email has already been taken.'] }))
-  })
-
-  it("doesn't remember an answer that comes after its rules went stale, like one with a signal of its own", async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
-    try {
-      const requests: string[] = []
-      let release = () => {}
-      client.useHttpClient({
-        request: async (config) => {
-          const asked = config.headers?.['Precognition-Rules'] === '2'
-          requests.push(`${config.headers?.['Precognition-Validate-Only']}${asked ? ' with rules' : ''}`)
-          if (requests.length === 2) await new Promise<void>((resolve) => (release = resolve))
-          const headers = { precognition: 'true', 'precognition-success': 'true', 'precognition-rules': '2' }
-          const rules = { starts: field([['after', ['2031-02-03']]], { expires: 60 }), note: field([], { server: true }) }
-          return asked ? { status: 200, data: { rules }, headers } : { status: 204, data: '', headers }
-        },
-      })
-      const data = { starts: '2031-02-04', note: 'x' }
-      await client.post('/trips', data, { validate: ['starts'] })
-      const late = client.post('/trips', data, { validate: ['note'], signal: new AbortController().signal })
-      vi.setSystemTime(Date.now() + 60_000)
-      await client.post('/trips', data, { validate: ['starts'] })
-      release()
-      await late
-      await client.post('/trips', data, { validate: ['note'] })
-
-      expect(requests).toEqual(['starts with rules', 'note', 'starts with rules', 'note'])
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('fetches the rules with every check while they come already stale, as in the last minute before midnight', async () => {
-    const rules = { 'post /trips': { starts: field([], { server: true, fresh: true, expires: 0 }) } }
-    server = fakeServer(rules)
-    const check = () => client.post('/trips', { starts: '2031-02-04' }, { validate: ['starts'] }).catch(() => null)
-    await check()
-    await check()
-    // The first check after midnight brings the date back.
-    rules['post /trips'] = { starts: field([['after', ['2031-02-03']]], { expires: 60 }) }
-    await check()
-    await check()
-
-    expect(server.requests).toEqual(Array(3).fill({ method: 'post', url: '/trips', only: 'starts', rules: true }))
   })
 
   it("doesn't call onSuccess when the server passes but a field failed here", async () => {
@@ -1084,6 +1084,34 @@ describe('stock Inertia useForm(method, url, data)', () => {
     expect(server.requests).toHaveLength(1)
   })
 
+  it.each([
+    ['learning the rules', false],
+    ['with the rules', true],
+  ])('only cancels checks with the same fingerprint, as laravel-precognition does, %s', async (_, known) => {
+    client.useHttpClient({
+      request: async (config) => {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+        if (config.signal?.aborted) throw new HttpCancelledError()
+        const headers = { precognition: 'true', 'precognition-success': 'true', 'precognition-rules': '2' }
+        return config.headers?.['Precognition-Rules'] === '2' ? { status: 200, data: { rules: schema }, headers } : { status: 204, data: '', headers }
+      },
+    })
+    const both = async (url: string, first?: string | null, second?: string | null) => {
+      if (known) await client.post(url, { email: '' }, { validate: ['name'] })
+      const check = (email: string, fingerprint?: string | null) =>
+        client.post(url, { email }, { validate: ['email'], fingerprint }).then(
+          () => 'passed',
+          (error) => (error instanceof HttpCancelledError ? 'cancelled' : error),
+        )
+      return Promise.all([check('a@example.com', first), check('b@example.com', second)])
+    }
+
+    expect(await both('/a', 'row 1', 'row 2')).toEqual(['passed', 'passed'])
+    expect(await both('/b', null, null)).toEqual(['passed', 'passed'])
+    expect(await both('/c', 'row 1', 'row 1')).toEqual(['cancelled', 'passed'])
+    expect(await both('/d')).toEqual(['cancelled', 'passed'])
+  })
+
   it('leaves a check with a signal of its own to the app to cancel, as laravel-precognition does', async () => {
     const signals: Array<AbortSignal | undefined> = []
     client.useHttpClient({
@@ -1184,6 +1212,17 @@ describe('stock Inertia useForm(method, url, data)', () => {
     form.name = 'Taylor'
     form.validate('name')
     await vi.waitFor(() => expect(server.requests).toEqual([{ method: 'post', url: '/users', only: 'name,age', rules: true }]))
+  })
+
+  // Like a tenant's id, which can pick what a Rule::in() list holds.
+  it('keeps the rules and answers of requests with other headers apart', async () => {
+    const check = (headers: Record<string, string>) => client.post('/users', { name: 'Taylor' }, { validate: ['name'], headers })
+    await check({ 'X-Tenant': 'a' })
+    await check({ 'x-tenant': 'a' })
+    await check({ 'X-Tenant': 'b' })
+    await check({ 'X-Tenant': 'a' })
+
+    expect(server.requests).toHaveLength(2)
   })
 
   it('caches rules for at most 50 URLs', async () => {

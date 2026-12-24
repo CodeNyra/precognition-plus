@@ -21,6 +21,8 @@ composer require codenyra/precognition-plus
 npm install precognition-plus
 ```
 
+As soon as the Composer package is live, anyone who gets past a form's `authorize()` can read its browser rules, with the values in lists like `Rule::in()`, even before your site uses the npm package. So before you deploy, go through your forms and [keep private rules on the server](#keeping-rules-private).
+
 Then call `setupPrecognitionPlus()` once, before your app starts.
 
 ```ts
@@ -35,7 +37,7 @@ From then on, every FormRequest on a route with `HandlePrecognitiveRequests` get
 ## How it works
 
 1. A form's first validation request goes to the server as usual, and the response also carries the FormRequest's browser rules, with Laravel's own messages.
-2. After that, browser rules run in the browser. A field with a server rule is sent once its browser rules pass, unless the server already passed that value. When its rules read another field, or hold your own code like a closure, it sends the whole check to the server every time instead, as plain Precognition does, so while it's touched and passes its browser rules, every check of the form is a request. [`#[BrowserCache]`](docs/custom-rules.md#answers-from-the-server) lets a field reuse a pass again when its code only reads its value and none of its rules read another field.
+2. After that, browser rules run in the browser. A field with a server rule is sent once its browser rules pass, unless the server already passed that value. When its rules read another field, or hold your own code like a closure, it sends the whole check to the server every time instead, as plain Precognition does, so while it's touched and passes its browser rules, every check of the form is a request. [`#[BrowserCache]`](docs/custom-rules.md#answers-from-the-server) lets a field reuse a pass again when its code only reads its value and none of its rules read another field. If `rules()` itself reads the input, like `$this->type === 'business'`, the browser doesn't show an error by rules that may have changed. It fetches them again, and the server answers that check.
 3. Submitting still runs every rule on the server, as before.
 
 An Inertia visit or a submit through Precognition drops the rules and remembered passes. Polls, partial reloads and prefetches keep them. After a save Precognition Plus can't see, like a `useHttp()` submit, call `forgetPrecognitionPlus()` if the rules or answers depend on what was saved.

@@ -232,8 +232,8 @@ it('lists the field that unique takes the ignored id from', function () {
         ->and($schema['name'])->not->toHaveKey('depends');
 });
 
-it('sends date comparisons against a date written as YYYY-MM-DD to the browser, until a minute before midnight', function () {
-    Date::setTestNow('2026-12-02 23:58:00');
+it('sends date comparisons against a date written as YYYY-MM-DD to the browser', function () {
+    Date::setTestNow('2026-12-02 12:00:00');
 
     $schema = schemaFor([
         'ends_at' => 'required|date|after:2031-02-03',
@@ -241,7 +241,7 @@ it('sends date comparisons against a date written as YYYY-MM-DD to the browser, 
         'formatted' => 'date_format:Y-m-d|before:2031-02-03',
     ]);
 
-    expect($schema['ends_at'])->toMatchArray(['server' => false, 'expires' => 60])
+    expect($schema['ends_at'])->toMatchArray(['server' => false])
         ->and($schema['ends_at'])->not->toHaveKey('fresh')
         ->and($schema['ends_at']['rules'][1])->toBe(['rule' => 'date', 'params' => [], 'message' => 'The ends at field must be a valid date.'])
         ->and($schema['ends_at']['rules'][2])->toBe(['rule' => 'after', 'params' => ['2031-02-03'], 'message' => 'The ends at field must be a date after 2031-02-03.'])
@@ -249,19 +249,6 @@ it('sends date comparisons against a date written as YYYY-MM-DD to the browser, 
         ->and(array_column($schema['formatted']['rules'], 'params'))->toBe([['Y-m-d'], ['2031-02-03']]);
 });
 
-it('keeps date comparisons on the server in the last minute before midnight, until the browser has the next rules', function () {
-    Date::setTestNow('2026-12-02 23:59:30');
-
-    $schema = schemaFor(['ends_at' => 'required|after:2031-02-03', 'starts_at' => 'required|after:now']);
-
-    expect($schema['ends_at'])->toMatchArray(['server' => true, 'fresh' => true, 'expires' => 0])
-        ->and(array_column($schema['ends_at']['rules'], 'rule'))->toBe(['required'])
-        // A comparison that stays on the server anyway has nothing to fetch again.
-        ->and($schema['starts_at'])->not->toHaveKey('expires');
-});
-
-// The rules only go stale at the app's midnight, and text like today moves on at the midnight of
-// whatever zone Laravel reads it in.
 it('leaves a date written any other way to the server', function () {
     Date::setTestNow('2026-12-02 12:00:00');
 
@@ -329,111 +316,6 @@ it('compares a date written as YYYY-MM-DD as text, as Laravel does', function (s
     'Apia, the day after the one it skipped' => ['Pacific/Apia', null, '2012-01-01'],
 ]);
 
-// Laravel reads 2011-12-30 in Apia as the midnight that starts 2011-12-31, so the two are equal.
-it('leaves a date to the server when the clocks skip it or the day next to it', function () {
-    date_default_timezone_set('Pacific/Apia');
-    Date::setTestNow('2026-01-15 12:00:00');
-
-    try {
-        foreach (['', 'date_format:Y-m-d|'] as $format) {
-            $schema = schemaFor(['skipped' => "{$format}after:2011-12-30", 'next' => "{$format}before:2011-12-31"]);
-
-            expect(Validator::make(['day' => '2011-12-31'], ['day' => "{$format}after:2011-12-30"])->passes())->toBeFalse()
-                ->and(Validator::make(['day' => '2011-12-30'], ['day' => "{$format}before:2011-12-31"])->passes())->toBeFalse()
-                ->and(array_column($schema['skipped']['rules'], 'rule'))->not->toContain('after')
-                ->and(array_column($schema['next']['rules'], 'rule'))->not->toContain('before')
-                ->and($schema['skipped']['server'])->toBeTrue()
-                ->and($schema['next']['server'])->toBeTrue();
-        }
-    } finally {
-        date_default_timezone_set(config('app.timezone'));
-    }
-});
-
-it('counts midnight in the app timezone', function () {
-    date_default_timezone_set('Asia/Tokyo');
-
-    try {
-        // 23:58 in Tokyo.
-        Date::setTestNow(Date::parse('2026-12-02 14:58:00', 'UTC'));
-
-        expect(schemaFor(['born' => 'before_or_equal:2000-01-01'])['born']['expires'])->toBe(60);
-    } finally {
-        date_default_timezone_set(config('app.timezone'));
-    }
-});
-
-it("counts the seconds to midnight when the app's dates aren't Carbon's", function (mixed $dates) {
-    Date::setTestNow('2026-12-02 12:00:00');
-    Date::use($dates);
-
-    try {
-        expect(schemaFor(['born' => 'before_or_equal:2000-01-01'])['born']['expires'])->toBe(43140);
-    } finally {
-        Date::useDefault();
-    }
-})->with([
-    'a class' => [DateTimeImmutable::class],
-    'a closure' => [fn () => fn (DateTimeInterface $date) => DateTimeImmutable::createFromInterface($date)],
-]);
-
-// An app that builds the date in the rule from today reads it in the zone PHP works in, before the
-// closure moves it to Bogota, where it's 17:00.
-it("counts to the midnight of the zone PHP works in when the app's date factory is a closure that moves dates to another", function () {
-    Date::setTestNow('2026-06-15 22:00:00');
-    Date::use(fn (DateTimeInterface $date) => $date->setTimezone('America/Bogota'));
-
-    try {
-        expect(schemaFor(['born' => 'before_or_equal:2000-01-01'])['born']['expires'])->toBe(7140);
-    } finally {
-        Date::useDefault();
-    }
-});
-
-// In Chicago a date class built from the clock's text reads 01:10 as the first of the two, an hour early.
-it("leaves date comparisons to the server until the clocks have gone back when the app's dates are built from text", function (string $utc, int $expires) {
-    date_default_timezone_set('America/Chicago');
-
-    try {
-        Date::setTestNow(Date::createFromTimestamp(strtotime("{$utc} UTC"), 'America/Chicago'));
-        Date::use(DateTimeImmutable::class);
-
-        $born = schemaFor(['born' => 'before_or_equal:2000-01-01'])['born'];
-
-        expect($born['expires'])->toBe($expires)
-            ->and($born['server'])->toBe($expires === 0);
-    } finally {
-        Date::useDefault();
-        date_default_timezone_set(config('app.timezone'));
-    }
-})->with([
-    '01:10 for the second time' => ['2026-11-01 07:10:00', 0],
-    '02:10, an hour later' => ['2026-11-01 08:10:00', 78540],
-]);
-
-it('leaves date comparisons to the server when the clocks change around midnight', function (string $zone, string $utc, int $expires) {
-    date_default_timezone_set($zone);
-
-    try {
-        Date::setTestNow(Date::createFromTimestamp(strtotime("{$utc} UTC"), $zone));
-
-        $born = schemaFor(['born' => 'before_or_equal:2000-01-01'])['born'];
-
-        expect($born['expires'])->toBe($expires)
-            ->and($born['server'])->toBe($expires === 0);
-    } finally {
-        date_default_timezone_set(config('app.timezone'));
-    }
-})->with([
-    // 23:50 on 1 November 2025. The hour from midnight came twice that night, and PHP's midnight is the
-    // second. Cuba kept summer time through November 2026, so that year's dates don't show it.
-    'Havana, the night the clocks go back' => ['America/Havana', '2025-11-02 03:50:00', 0],
-    'Havana, the night before' => ['America/Havana', '2025-11-01 03:50:00', 540],
-    // 23:30 on 27 March. The same time on the 28th is skipped, so PHP's next day is the 29th.
-    'Nuuk, the eve of the clocks going forward' => ['America/Nuuk', '2026-03-28 01:30:00', 0],
-    'Nuuk, the night before' => ['America/Nuuk', '2026-03-27 01:30:00', 1740],
-]);
-
 it('leaves the date comparisons Laravel reads some other way to the server', function () {
     Date::setTestNow('2026-12-02 12:00:00');
 
@@ -486,7 +368,7 @@ it('asks the server every time about fields with rule code from the app', functi
     }
 });
 
-it("asks the server every time about Laravel's rules that wrap other rules or hold app code", function () {
+it("asks the server every time about Laravel's rules that may read more than their field", function () {
     $schema = schemaFor([
         'required_if_closure' => [Rule::requiredIf(fn () => request('type') === 'business')],
         'any_of' => [Rule::anyOf([['required_if:type,business'], ['nullable']])],
@@ -496,16 +378,21 @@ it("asks the server every time about Laravel's rules that wrap other rules or ho
         'password_rules' => ['required', Password::min(8)->rules(['different:email'])],
         'email_rules' => ['required', Rule::email()->rules(['ends_with:@example.com'])],
         'can' => ['required', Rule::can('pick')],
+        // Often built from the input, like Rule::requiredIf($this->type === 'business').
         'required_if_bool' => [Rule::requiredIf(true)],
-        'unique' => [Rule::unique('users')->ignore(5)],
+        'unique' => [Rule::unique('users')->ignore(5)->where('team_id', 1)],
+        'exists' => [Rule::exists('users', 'id')],
+        'password' => [Password::min(8)->mixedCase()],
+        'email' => [Rule::email()->strict()],
+        'file' => [Rule::file()->max(1024)],
         'enum' => [Rule::enum(Priority::class)->only([Priority::High])],
     ]);
 
-    foreach (['required_if_closure', 'any_of', 'unique_where', 'unique_app_rule', 'password_rules', 'email_rules', 'can'] as $field) {
+    foreach (['required_if_closure', 'required_if_bool', 'any_of', 'unique_where', 'unique_app_rule', 'password_rules', 'email_rules', 'can'] as $field) {
         expect($schema[$field], $field)->toMatchArray(['server' => true, 'fresh' => true]);
     }
 
-    foreach (['required_if_bool', 'unique', 'enum'] as $field) {
+    foreach (['unique', 'exists', 'password', 'email', 'file', 'enum'] as $field) {
         expect($schema[$field], $field)->not->toHaveKey('fresh');
     }
 });

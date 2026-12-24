@@ -7,14 +7,21 @@ use CodeNyra\PrecognitionPlus\Tests\Fixtures\CouponRequest;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\FlakyRequest;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\HookedChildRequest;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\KeepsCouponPrivate;
+use CodeNyra\PrecognitionPlus\Tests\Fixtures\MergesInAuthorizeRequest;
+use CodeNyra\PrecognitionPlus\Tests\Fixtures\MergesInRulesRequest;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\PeekingRequest;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\PrivateCouponRequest;
+use CodeNyra\PrecognitionPlus\Tests\Fixtures\ReadsInputRequest;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\ScopesCoupons;
+use CodeNyra\PrecognitionPlus\Tests\Fixtures\SecretsRequest;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\SetsLocaleBriefly;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\StoreUserRequest;
 use CodeNyra\PrecognitionPlus\Tests\Fixtures\UserController;
+use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Foundation\Http\Middleware\ConvertEmptyStringsToNull;
 use Illuminate\Foundation\Http\Middleware\HandlePrecognitiveRequests;
+use Illuminate\Foundation\Http\Middleware\TrimStrings;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Route;
@@ -168,7 +175,6 @@ it('moves the date comparisons of a #[ServerOnly] field to the server without re
     $schema = PrecognitionPlus::schema($form);
 
     expect($schema['born'])->toMatchArray(['rules' => [], 'server' => true, 'fresh' => true])
-        ->and($schema['born'])->not->toHaveKey('expires')
         ->and($schema['name'])->not->toHaveKey('fresh');
 });
 
@@ -381,6 +387,76 @@ it('builds no rules for forms that change their input or validation', function (
     foreach ($hooked as $form) {
         expect(PrecognitionPlus::schema($form->setContainer(app())))->toBeNull();
     }
+});
+
+it('builds no rules for forms that change their input in authorize() or rules()', function () use ($precognitive) {
+    Route::middleware(HandlePrecognitiveRequests::class)->group(function () {
+        Route::post('/slugs', fn (MergesInAuthorizeRequest $request) => 'stored');
+        Route::post('/phones', fn (MergesInRulesRequest $request) => 'stored');
+    });
+
+    $this->postJson('/slugs', ['title' => 'Hello there'], $precognitive('title,slug'))->assertNoContent();
+    $this->postJson('/phones', ['phone' => '(555) 123-4567'], $precognitive('phone'))->assertNoContent();
+    // Here the merge gives the same phone back, but it wouldn't for the next one.
+    $this->postJson('/phones', ['phone' => '5551234567'], $precognitive('phone'))->assertNoContent();
+});
+
+it('marks the rules of a form that reads its input to build them', function (string $read, bool $varies) use ($precognitive) {
+    ReadsInputRequest::$read = $read;
+    Route::post('/companies/{company}', fn (ReadsInputRequest $request) => 'stored')->middleware(HandlePrecognitiveRequests::class);
+
+    $response = $this->postJson('/companies/7', ['type' => 'business', 'vat' => 'X1'], $precognitive('vat'))->assertOk();
+
+    expect($response->json('rules.vat.varies'))->toBe($varies ? true : null)
+        ->and($response->json('rules.type.varies'))->toBe($varies ? true : null)
+        ->and($response->json('rules.vat.rules.0.rule'))->toBe('max');
+})->with([
+    'a property' => ['property', true],
+    'input()' => ['input', true],
+    'request()' => ['helper', true],
+    'the JSON itself' => ['json', true],
+    'messages()' => ['messages', true],
+    'the route and the user' => ['route', false],
+]);
+
+it('gives the form and request() their own input back after building the rules', function () {
+    $request = Request::create('/x', 'POST', server: ['CONTENT_TYPE' => 'application/json'], content: '{"phone":"555-1"}');
+    app()->instance('request', $request);
+    $form = FormRequest::createFrom($request, new MergesInRulesRequest)->setContainer(app());
+
+    expect(PrecognitionPlus::schema($form))->toBeNull()
+        ->and($form->json())->toBe($request->json())
+        ->and($request->input())->toBe(['phone' => '555-1']);
+});
+
+it("leaves fields to the server whose text the app doesn't clean the way the browser does", function () use ($precognitive) {
+    $fields = fn () => array_keys($this->postJson('/checkouts', ['name' => 'Taylor'], $precognitive('name'))->assertOk()->json('rules'));
+    Route::post('/checkouts', fn (SecretsRequest $request) => 'stored')->middleware(HandlePrecognitiveRequests::class);
+    $all = ['name', 'api_token', 'password', 'pin', 'address', 'address.city'];
+
+    expect($fields())->toBe($all);
+
+    // pin compares with pin_confirmation.
+    TrimStrings::except(['api_*', 'pin_confirmation', 'address.city']);
+    expect($fields())->toBe(['name', 'password', 'address']);
+    TrimStrings::flushState();
+
+    TrimStrings::skipWhen(fn (Request $request) => $request->is('checkouts'));
+    expect($fields())->toBe(['password', 'address']);
+    TrimStrings::flushState();
+
+    ConvertEmptyStringsToNull::skipWhen(fn () => true);
+    expect($fields())->toBe([]);
+    ConvertEmptyStringsToNull::flushState();
+
+    // An app can move them from every request to its own middleware group.
+    $kernel = app(Kernel::class);
+    $cleaning = [TrimStrings::class, ConvertEmptyStringsToNull::class];
+    $kernel->setGlobalMiddleware(array_values(array_diff($kernel->getGlobalMiddleware(), $cleaning)));
+    expect($fields())->toBe([]);
+
+    Route::post('/checkouts', fn (SecretsRequest $request) => 'stored')->middleware([...$cleaning, HandlePrecognitiveRequests::class]);
+    expect($fields())->toBe($all);
 });
 
 it('still builds rules for forms that only override messages(), attributes() and the like', function () {

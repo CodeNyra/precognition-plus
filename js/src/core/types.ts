@@ -19,8 +19,8 @@ export interface FieldSchema {
   depends?: string[]
   // The server's answer can change while the values don't.
   fresh?: boolean
-  // Seconds until a date in the rules goes stale.
-  expires?: number
+  // rules() read the input, so the rules may have changed since the server sent them.
+  varies?: boolean
 }
 
 export type ValidationSchema = Record<string, FieldSchema>

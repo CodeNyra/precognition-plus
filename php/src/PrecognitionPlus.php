@@ -4,6 +4,8 @@ namespace CodeNyra\PrecognitionPlus;
 
 use Closure;
 use CodeNyra\PrecognitionPlus\Schema\SchemaBuilder;
+use CodeNyra\PrecognitionPlus\Support\InputCleaning;
+use CodeNyra\PrecognitionPlus\Support\WatchedInput;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
@@ -29,10 +31,14 @@ class PrecognitionPlus
     /** The request attribute that holds the built rules until the response is ready. */
     private const RULES = 'precognition-plus.rules';
 
+    /** The request attribute that holds the form's input as it was before the form could change it. */
+    private const INPUT = 'precognition-plus.input';
+
     public static function capture(FormRequest $form, Request $request): void
     {
         if ($request->headers->get(static::HEADER) === static::VERSION && ! $request->attributes->has(static::HEADER)) {
             $request->attributes->set(static::HEADER, $form);
+            $request->attributes->set(self::INPUT, $form->input());
         }
     }
 
@@ -48,7 +54,9 @@ class PrecognitionPlus
                 && ! $request->attributes->has(self::RULES)
                 && $request->isPrecognitive()
                 && config('precognition-plus.enabled')
-                && static::reachedValidation($form)) {
+                && static::reachedValidation($form)
+                // A form that changes its input, like with merge() in authorize(), validates something else than the browser has.
+                && $request->attributes->get(self::INPUT, $form->input()) === $form->input()) {
                 $request->attributes->set(self::RULES, static::schema($form));
             }
         } catch (Throwable $e) {
@@ -59,10 +67,15 @@ class PrecognitionPlus
     public static function attach(Request $request, Response $response): void
     {
         $schema = $request->attributes->get(self::RULES);
+
+        if (! is_array($schema)) {
+            return;
+        }
+
         $status = $response->getStatusCode();
         $content = $response->getContent(); // False for streamed responses.
 
-        if (! is_array($schema) || ! in_array($status, [204, 422], true) || $content === false) {
+        if (! in_array($status, [204, 422], true) || $content === false) {
             return;
         }
 
@@ -168,13 +181,15 @@ class PrecognitionPlus
                 return null;
             }
 
-            [$rules, $messages, $attributes] = Closure::bind(
-                fn () => [$this->validationRules(), $this->messages(), $this->attributes()],
-                $form,
-                FormRequest::class,
-            )();
+            $input = WatchedInput::during($form, function () use ($form, &$rules, &$messages, &$attributes) {
+                [$rules, $messages, $attributes] = Closure::bind(
+                    fn () => [$this->validationRules(), $this->messages(), $this->attributes()],
+                    $form,
+                    FormRequest::class,
+                )();
+            });
 
-            if (count($rules) > static::MAX_FIELDS) {
+            if ($input->changed || count($rules) > static::MAX_FIELDS) {
                 return null;
             }
 
@@ -187,8 +202,18 @@ class PrecognitionPlus
             $builder = new SchemaBuilder(app('translator'), $changed, config('precognition-plus.rules', []), app('validator'));
             $schema = $builder->build($rules, $messages, $attributes, static::serverOnly($form), self::named($form, BrowserCache::class));
 
-            // A field that isn't valid UTF-8 can't be JSON encoded, so leave it to the server.
-            return array_filter($schema, fn (array $field, string|int $attribute) => json_encode([$attribute => $field]) !== false, ARRAY_FILTER_USE_BOTH);
+            // Rules built from the input may not hold once it changes, so the browser only trusts them on a pass.
+            if ($input->read) {
+                $schema = array_map(fn (array $field) => [...$field, 'varies' => true], $schema);
+            }
+
+            $reads = fn (string|int $attribute, array $field) => [(string) $attribute, ...($field['depends'] ?? [])];
+            $differences = InputCleaning::differences(app('request'), array_merge([], ...array_map($reads, array_keys($schema), $schema)));
+
+            // Leave a field to the server when the app cleans its text, or that of a field it reads,
+            // some other way than the browser. A field that isn't valid UTF-8 can't be JSON encoded.
+            return array_filter($schema, fn (array $field, string|int $attribute) => array_intersect($reads($attribute, $field), $differences) === []
+                && json_encode([$attribute => $field]) !== false, ARRAY_FILTER_USE_BOTH);
         } catch (Throwable $e) {
             report($e);
 

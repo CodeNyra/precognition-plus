@@ -8,16 +8,18 @@ use CodeNyra\PrecognitionPlus\BrowserRules;
 use CodeNyra\PrecognitionPlus\Support\Dates;
 use Illuminate\Contracts\Translation\Translator;
 use Illuminate\Contracts\Validation\ImplicitRule;
-use Illuminate\Contracts\Validation\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Translation\Translator as FileTranslator;
 use Illuminate\Validation\Factory;
-use Illuminate\Validation\Rules\AnyOf;
-use Illuminate\Validation\Rules\Can;
+use Illuminate\Validation\Rules\Email;
 use Illuminate\Validation\Rules\Enum;
+use Illuminate\Validation\Rules\Exists;
+use Illuminate\Validation\Rules\File;
+use Illuminate\Validation\Rules\ImageFile;
+use Illuminate\Validation\Rules\Password;
+use Illuminate\Validation\Rules\Unique;
 use ReflectionProperty;
 use Stringable;
-use UnitEnum;
 
 /** @internal */
 final class SchemaBuilder
@@ -42,7 +44,7 @@ final class SchemaBuilder
      * @param  array<string, string>  $attributes
      * @param  list<string>  $serverOnly  The fields #[ServerOnly] names, whose rules all stay on the server.
      * @param  list<string>  $cached  The fields #[BrowserCache] names, whose server answers the browser may reuse.
-     * @return array<string, array{rules: list<array<string, mixed>>, server: bool, nullable: bool, type: string, sometimes?: true, depends?: list<string>, fresh?: true, expires?: int}>
+     * @return array<string, array{rules: list<array<string, mixed>>, server: bool, nullable: bool, type: string, sometimes?: true, depends?: list<string>, fresh?: true}>
      */
     public function build(array $rules, array $messages = [], array $attributes = [], array $serverOnly = [], array $cached = []): array
     {
@@ -146,16 +148,11 @@ final class SchemaBuilder
         $sometimes = false;
         $depends = [];
         $client = [];
-        $expires = null;
 
         // The app's own code, like a rule class, a closure or a rule from Validator::extend(), might
         // read anything, so the browser doesn't keep its field's answers unless #[BrowserCache] names
         // the field. That goes for one with a browser half too, whose answer the server's includes.
-        $fresh = false;
-
-        foreach ($unread as $object) {
-            $fresh = $fresh || self::changesOnItsOwn($object);
-        }
+        $fresh = array_filter($unread, fn (object $rule) => ! self::onlyReadsItsField($rule)) !== [];
 
         foreach ($rules as [$name, , $rule]) {
             $fresh = $fresh || self::isClass($name, $rule) || $resolver->isExtension($name);
@@ -184,15 +181,6 @@ final class SchemaBuilder
             // Leave it to the server when Laravel may skip the rules, or #[ServerOnly] names the field.
             $entry = $serverOnly ? null : $this->browserEntry($attribute, $name, $parameters, $rule, $field, $resolver);
 
-            // A date in the rules, like one the app builds from today's, is only right until midnight,
-            // so the browser fetches the rules again by then. In the last minute the server compares
-            // it, until the next day's rules arrive.
-            if ($entry !== null && in_array($name, Dependencies::DATE_COMPARISONS, true)) {
-                $left = max(0, Dates::secondsLeft());
-                $expires = min($expires ?? $left, $left);
-                $entry = $expires > 0 ? $entry : null;
-            }
-
             if ($entry === null) {
                 $server = true;
                 $fresh = $fresh || self::changesOnTheServer($name, $parameters, $field);
@@ -217,10 +205,6 @@ final class SchemaBuilder
             $schema['fresh'] = true;
         }
 
-        if ($expires !== null) {
-            $schema['expires'] = $expires;
-        }
-
         return $schema;
     }
 
@@ -238,44 +222,19 @@ final class SchemaBuilder
     }
 
     /**
-     * Whether a rule object's answer can change while its field doesn't. That's app code, and
-     * Laravel's rules that wrap other rules or hold app code, like Rule::anyOf(), Rule::requiredIf()
-     * with a closure, Rule::can() with its gate, or Password with rules added by rules(), which can
-     * read other fields. A field with Rule::when() or an object Laravel casts to a rule string never
-     * gets here, since it's left out.
+     * Whether a rule object left to the server is one of Laravel's that reads nothing but its
+     * field's value, so its answer holds while the value does. Any other object may read more, like
+     * the app's own code, a rule that wraps others or holds a closure, or Rule::requiredIf(), whose
+     * condition may come from the input.
      */
-    private static function changesOnItsOwn(object $rule): bool
+    private static function onlyReadsItsField(object $rule): bool
     {
-        // A rule class of the app's returns before customRules is read, since it may have one of its own that isn't set yet.
-        return $rule instanceof AnyOf || $rule instanceof Can || self::holdsAppCode($rule)
-            || (property_exists($rule, 'customRules') && (new ReflectionProperty($rule, 'customRules'))->getValue($rule) !== []);
-    }
-
-    /** Whether the value is, or holds a few levels down, a closure or an object of the app's. */
-    private static function holdsAppCode(mixed $value, int $depth = 3): bool
-    {
-        // A rule like Password keeps the validator it last ran with, and with it the app's extensions.
-        if ($value instanceof Validator) {
-            return false;
-        }
-
-        // An anonymous class is named after what it implements, like Illuminate\Contracts\Validation\ValidationRule@anonymous.
-        if (is_object($value) && ! $value instanceof UnitEnum
-            && (! str_starts_with($value::class, 'Illuminate\\') || str_contains($value::class, '@anonymous'))) {
-            return true;
-        }
-
-        if ($depth === 0 || (! is_array($value) && ! is_object($value))) {
-            return false;
-        }
-
-        foreach ((array) $value as $item) {
-            if (self::holdsAppCode($item, $depth - 1)) {
-                return true;
-            }
-        }
-
-        return false;
+        return match ($rule::class) {
+            Unique::class, Exists::class => $rule->queryCallbacks() === [],
+            // Rules added with rules() can read other fields.
+            Password::class, Email::class, File::class, ImageFile::class => (new ReflectionProperty($rule, 'customRules'))->getValue($rule) === [],
+            default => false,
+        };
     }
 
     /**

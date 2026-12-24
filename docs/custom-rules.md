@@ -407,9 +407,9 @@ A field with a rule that stays on the server asks the server about it. When
 the field has a closure, a rule class of your own or a rule from
 `Validator::extend()`, it asks every time, since the browser can't know what
 your code reads. A rule class or extension you list for the browser counts
-too, whenever the field goes to the server. So does one of Laravel's rules
-that holds your code or other rules, like `Rule::anyOf()`,
-`Rule::requiredIf()` with a closure, `Rule::can()`, `unique` with a `where()`
+too, whenever the field goes to the server. So does one of Laravel's rule
+objects that may read more than the field, like `Rule::anyOf()`, `Rule::can()`
+or `Rule::requiredIf()`, `Rule::unique()` or `Rule::exists()` with a `where()`
 closure, or `Password`, `Rule::email()` or `File` with rules added by
 `rules()`. A field with `Rule::when()`, `Rule::forEach()` or a rule given
 through `str()` also asks every time, and none of its rules run in the

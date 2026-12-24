@@ -1,4 +1,4 @@
-import { client, type Config, HttpCancelledError, type HttpResponse, HttpResponseError } from 'laravel-precognition'
+import { client, type Config, HttpCancelledError, HttpNetworkError, type HttpResponse, HttpResponseError } from 'laravel-precognition'
 import { withAppRules } from '../browser_rules'
 import { checkField, hasQuery, received, schemaKey } from './engine'
 import type { RuleValidators, ValidationSchema } from './types'
@@ -6,6 +6,16 @@ import { findPath, hasFile, hasOwn, isPlainObject } from './utils'
 
 type Errors = Record<string, string[]>
 type Send = (url: string, data?: Record<string, unknown>, config?: Config) => Promise<unknown>
+
+// What's known about the forms that send to one method and URL with the same headers.
+type Form = {
+  // Undefined until the server answers, and null when it sends none.
+  rules?: ValidationSchema | null
+  // The value each field last passed the server with.
+  passes: Map<string, string>
+  // Counts the checks, so the late answer of an older one, like one with a signal of its own, isn't kept.
+  turn: number
+}
 
 // Every method is wrapped so that a real submit (precognitive: false) clears the cache. GET and
 // DELETE send their data in the query string, so beyond that they're left to plain Precognition.
@@ -29,28 +39,22 @@ export function forgetPrecognitionPlus(): void {
 // the server. See docs/custom-rules.md.
 export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}): () => void {
   const validators = withAppRules(options.rules)
-  let schemas = new Map<string, ValidationSchema | null>()
-  // The value each field last passed the server with.
-  let cache = new Map<string, string>()
-  // When each key's date rules go stale.
-  let deadlines = new Map<string, { sent: Clock; ms: number }>()
+  const forms = new Map<string, Form>()
   const inflight = new Map<string, AbortController>()
-  // The latest check of each key, so the late answer of an older one, like one with a signal of its own, isn't kept.
-  let turns = 0
-  const latest = new Map<string, number>()
 
+  const formFor = (key: string): Form => {
+    const known = forms.get(key)
+    if (known) return known
+    // Without Inertia visits to clear them, the forms start over once there are 50.
+    if (forms.size >= 50) forms.clear()
+    const form = { passes: new Map(), turn: 0 }
+    forms.set(key, form)
+    return form
+  }
   // A visit or a submit can change both the rules and the answers (think of a unique check), so
-  // drop them, and ignore late responses to requests sent before.
-  let generation = 0
-  const clear = () => {
-    schemas = new Map()
-    cache = new Map()
-    deadlines = new Map()
-  }
-  const forget = () => {
-    clear()
-    generation++
-  }
+  // drop them. The late response to a check sent before only changes the form it came from, which
+  // nothing reads anymore.
+  const forget = () => forms.clear()
   // Inertia sends no inertia:navigate for a visit that ends on the same page, like a submit that
   // redirects back, so inertia:finish forgets too. So does inertia:start, since a visit's own
   // onSuccess runs before it finishes and can check the form. A poll, a partial reload or a prefetch
@@ -92,15 +96,6 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
   // holds. Names with a * or an escaped dot don't, since they don't name a single value.
   const cacheable = (schema: ValidationSchema, entry: string) =>
     hasOwn(schema, entry) && !/[*\\]/.test(entry) && !schema[entry].fresh && !schema[entry].depends?.length
-  // Only a pass is cached. A failure can go stale, like a name that was taken and is free again,
-  // and showing it would turn away a value Laravel takes. A field isn't cached when its value
-  // serializes to over 10,000 characters, so it goes to the server every time.
-  const remember = (since: number, turn: number, key: string, values: Map<string, string>) => {
-    if (since !== generation || latest.get(key) !== turn) return
-    for (const [entry, value] of values) {
-      if (value.length <= 10_000) cache.set(`${key} ${entry}`, value)
-    }
-  }
 
   const originals = Object.fromEntries(METHODS.map((method) => [method, client[method]])) as Record<
     (typeof METHODS)[number],
@@ -109,27 +104,17 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
 
   for (const method of METHODS) {
     const intercept = (url: string, data: Record<string, unknown> = {}, config: Config = {}): (() => unknown) => {
-      const key = schemaKey(routedMethod(method, data), url)
+      const route = schemaKey(routedMethod(method, data), url)
       const only = config.only ?? config.validate
 
       // Any new request for this form makes its pending check stale, even one answered here.
-      // laravel-precognition only cancels a check when the next one goes through it.
-      inflight.get(key)?.abort()
-      inflight.delete(key)
-
-      // Date rules go stale at the server's midnight, and so do the answers cached with them and
-      // those of checks still out, like one with a signal of its own.
-      const deadline = deadlines.get(key)
-      if (deadline && elapsed(deadline.sent) >= deadline.ms) {
-        schemas.delete(key)
-        deadlines.delete(key)
-        for (const cached of Array.from(cache.keys())) if (cached.startsWith(`${key} `)) cache.delete(cached)
-        generation++
+      // laravel-precognition only cancels a check when the next one goes through it. As there, a
+      // fingerprint of the app's own picks the checks that cancel each other, and null cancels none.
+      const fingerprint = config.fingerprint === undefined ? route : config.fingerprint
+      if (fingerprint !== null) {
+        inflight.get(fingerprint)?.abort()
+        inflight.delete(fingerprint)
       }
-
-      const since = generation
-      const turn = ++turns
-      latest.set(key, turn)
 
       // A submit forgets when it goes out too, so a check from its own callbacks asks again.
       if (config.precognitive === false) {
@@ -139,30 +124,47 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         }
       }
 
+      // The headers count too, since the server can pick the rules by them, like by a tenant's id.
+      const key = route + headersKey(config)
+      const form = formFor(key)
+      const turn = ++form.turn
+
+      // Only a pass is kept. A failure can go stale, like a name that was taken and is free again,
+      // and showing it would turn away a value Laravel takes. A value that serializes to over
+      // 10,000 characters isn't kept, so it goes to the server every time.
+      const remember = (values: Map<string, string>) => {
+        if (form.turn !== turn) return
+        for (const [entry, value] of values) {
+          if (value.length <= 10_000) form.passes.set(entry, value)
+        }
+      }
+
       // Every check from here on can be cancelled by the next request for this form, except one
       // with a signal of its own, which is the app's to cancel, as in laravel-precognition. What
       // the app's onFinish returns is passed on, since laravel-precognition waits for a promise.
       const cancellable = (options: Config): Config => {
-        if (options.signal) return options
+        if (options.signal || fingerprint === null) return options
         const controller = new AbortController()
-        inflight.set(key, controller)
+        inflight.set(fingerprint, controller)
         return {
           ...options,
           signal: controller.signal,
           onFinish: () => {
-            if (inflight.get(key) === controller) inflight.delete(key)
+            if (inflight.get(fingerprint) === controller) inflight.delete(fingerprint)
             return options.onFinish?.()
           },
         }
       }
       const check = (options: Config) => originals[method](url, data, cancellable(options))
-      // A check that goes out whole gets a newer answer for every touched field than one cached, and
+      // A check that goes out whole gets a newer answer for every touched field than one kept, and
       // one without a list of fields, or with a * name, for any field it may cover.
-      const whole = () => {
+      const dropPasses = () => {
         const names = Array.from(only ?? ['*'])
-        for (const cached of Array.from(cache.keys())) {
-          if (names.some((name) => (name.includes('*') ? cached.startsWith(`${key} `) : cached === `${key} ${name}`))) cache.delete(cached)
-        }
+        if (names.some((name) => name.includes('*'))) form.passes.clear()
+        else for (const name of names) form.passes.delete(name)
+      }
+      const whole = () => {
+        dropPasses()
         return () => check(config)
       }
 
@@ -182,39 +184,24 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         return whole()
       }
 
-      const schema = schemas.get(key)
       const touched = Array.from(only)
 
-      if (schema === undefined) {
-        // An app's own rules key comes without the header.
-        const rulesIn = (response: HttpResponse) => {
-          const rules = response.headers?.['precognition-rules'] === VERSION && typeof response.data === 'object' ? response.data?.rules : undefined
-          // PHP writes the rules of fields named 0, 1 and so on as a list, and no rules as [].
-          return rules && typeof rules === 'object' ? (Object.fromEntries(Object.entries(rules)) as ValidationSchema) : null
-        }
-        // Don't cache answers when the data can't be serialized, like with a BigInt.
+      // Sends the whole check and learns the rules from its response.
+      const fetchRules = () => {
+        dropPasses()
+        // Don't keep answers when the data can't be serialized, like with a BigInt.
         const first = received(data, hasQuery(url))
         const copy = first?.data
-        const sent = now()
         const learn = (response: HttpResponse, passed = true) => {
-          if (since !== generation) return
           const learned = rulesIn(response)
           // A 422 without rules that isn't about the fields sent came before the FormRequest, like from
           // a captcha that middleware checks first, so the next check asks for the rules again.
           if (learned === null && response.status === 422 && !concerns(response, touched)) return
-          // Without Inertia visits to clear it, the cache starts over once it holds 50 URLs.
-          if (!schemas.has(key) && schemas.size >= 50) clear()
-          schemas.set(key, learned)
-          const expires = Object.values(learned ?? {}).flatMap((field) => (typeof field.expires === 'number' ? [field.expires] : []))
-          if (expires.length) deadlines.set(key, { sent, ms: Math.min(...expires) * 1000 })
+          form.rules = learned
           // Only the pass of a single field sent is kept, since the server answered the others too.
           if (first === null || learned === null || !passed || touched.length !== 1 || !cacheable(learned, touched[0])) return
-          remember(since, turn, key, new Map([[touched[0], valueOf(copy, touched[0])]]))
+          remember(new Map([[touched[0], valueOf(copy, touched[0])]]))
         }
-
-        // The server turns a pass into a 200 with the rules. An app's onPrecognitionSuccess can
-        // return a promise of nothing, which leaves onSuccess without a response.
-        const passWithRules = (response?: HttpResponse) => response?.status === 200 && response.headers?.['precognition-success'] === 'true'
 
         return () => check({
           ...config,
@@ -240,10 +227,20 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
             learn(response, false)
             return config.onValidationError ? config.onValidationError(response, error) : Promise.reject(error)
           },
+        }).catch((error: unknown) => {
+          // Another origin whose CORS settings don't allow the rules header looks like a network
+          // error, so ask again without it. The form then works as plain Precognition.
+          if (!(error instanceof HttpNetworkError)) throw error
+          form.rules = null
+          return check(config)
         })
       }
 
-      if (schema === null) {
+      const { rules } = form
+
+      if (rules === undefined) return fetchRules()
+
+      if (rules === null) {
         return () => check(config)
       }
 
@@ -258,7 +255,11 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         // to the server as it is, so Laravel answers every touched field, as with plain Precognition.
         if (entry.includes('*')) return whole()
 
-        const { message, server } = checkField(schema, validators, entry, data, sent)
+        const { message, server } = checkField(rules, validators, entry, data, sent)
+
+        // The input has changed since rules() read it, so the rules may have too, and showing this
+        // error could turn away a value Laravel takes.
+        if (message !== null && rules[entry].varies) return fetchRules()
 
         // An empty message still counts as a failure, like in Laravel.
         if (message !== null) {
@@ -268,11 +269,11 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
 
         if (!server) continue
 
-        if (sent === null || !cacheable(schema, entry)) return whole()
+        if (sent === null || !cacheable(rules, entry)) return whole()
 
         const value = valueOf(sent.data, entry)
 
-        if (cache.get(`${key} ${entry}`) !== value) {
+        if (form.passes.get(entry) !== value) {
           send.push(entry)
           values.set(entry, value)
         }
@@ -294,7 +295,7 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         ...config,
         only: send,
         onPrecognitionSuccess: (response) => {
-          remember(since, turn, key, values)
+          remember(values)
           const all = errors()
           failed = Object.keys(all).length > 0
           if (!failed) return config.onPrecognitionSuccess?.(response) ?? response
@@ -304,7 +305,7 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
         onSuccess: (response) => (failed ? response : (config.onSuccess?.(response) ?? response)),
         onValidationError: (response) => {
           // The pass of an older value goes too, so the field asks again when it comes back.
-          for (const entry of send) cache.delete(`${key} ${entry}`)
+          for (const entry of send) form.passes.delete(entry)
           return fail(config, errors(errorsIn(response) ?? {}), response)
         },
       }).then((value) => (failed ? result : value))
@@ -335,23 +336,30 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
   }
 }
 
-type Clock = { wall: number; monotonic: number }
-
 // The parts of an Inertia visit that inertia:start and inertia:finish read.
 type Visit = { method?: string; only?: string[]; except?: string[]; reset?: string[]; poll?: boolean; prefetch?: boolean }
-
-const now = (): Clock => ({ wall: Date.now(), monotonic: performance.now() })
-
-// The wall clock keeps running while a laptop sleeps, and performance.now() ignores clock changes.
-const elapsed = (since: Clock) => {
-  const current = now()
-  return Math.max(current.wall - since.wall, current.monotonic - since.monotonic)
-}
 
 // The method Laravel routes a POST by. A string _method field overrides it.
 function routedMethod(method: string, data: unknown): string {
   return method === 'post' && isPlainObject(data) && typeof data._method === 'string' ? data._method : method
 }
+
+// The request's own headers as text, in the same order however they're written.
+function headersKey(config: Config): string {
+  const headers = Object.entries(config.headers ?? {}).filter(([, value]) => value !== undefined)
+  return headers.length ? ` ${JSON.stringify(headers.map(([name, value]) => [name.toLowerCase(), String(value)]).sort())}` : ''
+}
+
+// The rules a response carries. An app's own rules key comes without the header.
+function rulesIn(response: HttpResponse): ValidationSchema | null {
+  const rules = response.headers?.['precognition-rules'] === VERSION && typeof response.data === 'object' ? response.data?.rules : undefined
+  // PHP writes the rules of fields named 0, 1 and so on as a list, and no rules as [].
+  return rules && typeof rules === 'object' ? Object.fromEntries(Object.entries(rules)) : null
+}
+
+// The server turns a pass into a 200 with the rules. An app's onPrecognitionSuccess can return a
+// promise of nothing, which leaves onSuccess without a response.
+const passWithRules = (response?: HttpResponse) => response?.status === 200 && response.headers?.['precognition-success'] === 'true'
 
 // PHP writes the errors of fields named 0, 1 and so on as a list.
 const errorsIn = (response: HttpResponse): Errors | null => {
