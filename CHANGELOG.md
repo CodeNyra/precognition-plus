@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.5 (2026-12-24)
 
 - An app that runs `TrimStrings` after `ConvertEmptyStringsToNull` has its
   fields checked on the server. Before, the browser could turn away a text of
