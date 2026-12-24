@@ -118,6 +118,57 @@ describe('stock Inertia useForm(method, url, data)', () => {
     await expect(client.post('/users', blank(), { validate: ['name'] })).rejects.toThrow(HttpNetworkError)
   })
 
+  it("runs a check's callbacks once when it asks again, and fetches the rules once the server is back", async () => {
+    const asked: unknown[] = []
+    const ran: string[] = []
+    let reachable = false
+    client.useHttpClient({
+      request: async (config) => {
+        asked.push(config.headers?.['Precognition-Rules'])
+        if (!reachable) throw new HttpNetworkError('Failed to fetch')
+        return { status: 204, data: '', headers: { precognition: 'true', 'precognition-success': 'true' } }
+      },
+    })
+    // An app's onBeforeValidation can turn away a check whose data it has seen.
+    const check = () =>
+      client.post('/users', blank(), {
+        validate: ['name'],
+        onBefore: () => ran.push('before') === 1,
+        onStart: () => void ran.push('start'),
+        onFinish: () => void ran.push('finish'),
+      })
+
+    await expect(check()).rejects.toThrow(HttpNetworkError)
+    expect(ran).toEqual(['before', 'start', 'finish'])
+    expect(asked).toEqual(['2', undefined])
+
+    reachable = true
+    ran.length = 0
+    await check()
+    expect(asked).toEqual(['2', undefined, '2'])
+  })
+
+  it("asks again without the app's onBefore when CORS turns the rules header away", async () => {
+    const ran: string[] = []
+    client.useHttpClient({
+      request: async (config) => {
+        if (config.headers?.['Precognition-Rules']) throw new HttpNetworkError('Failed to fetch')
+        return { status: 204, data: '', headers: { precognition: 'true', 'precognition-success': 'true' } }
+      },
+    })
+
+    const response = await client.post('/users', blank(), {
+      validate: ['name'],
+      onBefore: () => ran.push('before') === 1,
+      onStart: () => void ran.push('start'),
+      onPrecognitionSuccess: () => void ran.push('success'),
+      onFinish: () => void ran.push('finish'),
+    })
+
+    expect(response).toMatchObject({ status: 204 })
+    expect(ran).toEqual(['before', 'start', 'success', 'finish'])
+  })
+
   it('picks up the rules from a failing first request', async () => {
     server.failWith({ email: ['The email has already been taken.'] })
     const form = precognitive()

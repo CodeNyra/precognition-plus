@@ -56,8 +56,9 @@
   until the rules are fetched again. Use rules like `required_if` instead to
   have the browser follow the other field. `$this->user` counts as reading the
   input too, since Laravel looks there before the route, while
-  `$this->route('user')` doesn't. What's read with `$this->get()` or
-  `$this->request` goes unnoticed, so read it with `input()`.
+  `$this->route('user')` doesn't. Before PHP 8.4, what's read with
+  `$this->post()`, `$this->get()` or `$this->request` goes unnoticed, and so
+  does `getContent()` on any PHP, so read it with `input()`.
 - A value from the input passed to a rule like
   `Rule::unique('users')->where('team_id', $this->team_id)` keeps a pass like
   any other, so a field that passed can go on showing no error after that
@@ -96,7 +97,8 @@
 - The browser cleans text the way `TrimStrings` and
   `ConvertEmptyStringsToNull` do by default. A field they treat some other way
   goes to the server every time, like one named in `TrimStrings::except()`, or
-  nearly every field when the app has turned either of them off.
+  nearly every field when the app has turned either of them off or runs
+  `TrimStrings` after `ConvertEmptyStringsToNull`.
 - The browser assumes PHP's 8 MB `post_max_size` and laravel-precognition's own
   HTTP client. It doesn't know about middleware of your own that changes the
   input, or client settings like axios interceptors, `withSerializer()` and

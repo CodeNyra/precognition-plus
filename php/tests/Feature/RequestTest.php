@@ -417,7 +417,18 @@ it('marks the rules of a form that reads its input to build them', function (str
     'the JSON itself' => ['json', true],
     'messages()' => ['messages', true],
     'the route and the user' => ['route', false],
+    'the method and the query string' => ['method', false],
 ]);
+
+it('notices a form that reads its input past input()', function (string $read) use ($precognitive) {
+    ReadsInputRequest::$read = $read;
+    Route::post('/companies/{company}', fn (ReadsInputRequest $request) => 'stored')->middleware(HandlePrecognitiveRequests::class);
+
+    $response = $this->postJson('/companies/7', ['type' => 'business', 'vat' => 'X1'], $precognitive('vat'))->assertOk();
+
+    expect($response->json('rules.vat.varies'))->toBeTrue()
+        ->and(request()->request)->toBe(request()->json());
+})->with(['post', 'get', 'bag', 'helper bag'])->skip(PHP_VERSION_ID < 80400, 'Needs the lazy objects of PHP 8.4.');
 
 it('gives the form and request() their own input back after building the rules', function () {
     $request = Request::create('/x', 'POST', server: ['CONTENT_TYPE' => 'application/json'], content: '{"phone":"555-1"}');
@@ -449,8 +460,14 @@ it("leaves fields to the server whose text the app doesn't clean the way the bro
     expect($fields())->toBe([]);
     ConvertEmptyStringsToNull::flushState();
 
-    // An app can move them from every request to its own middleware group.
+    // Trimmed last, a text of only spaces reaches Laravel empty and not as null.
     $kernel = app(Kernel::class);
+    $global = $kernel->getGlobalMiddleware();
+    $kernel->setGlobalMiddleware([...array_values(array_diff($global, [TrimStrings::class])), TrimStrings::class]);
+    expect($fields())->toBe([]);
+    $kernel->setGlobalMiddleware($global);
+
+    // An app can move them from every request to its own middleware group.
     $cleaning = [TrimStrings::class, ConvertEmptyStringsToNull::class];
     $kernel->setGlobalMiddleware(array_values(array_diff($kernel->getGlobalMiddleware(), $cleaning)));
     expect($fields())->toBe([]);

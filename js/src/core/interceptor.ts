@@ -203,9 +203,20 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
           remember(new Map([[touched[0], valueOf(copy, touched[0])]]))
         }
 
+        // The app's onFinish waits, since the check can take a second request.
+        let started = false
+        const finish = async () => {
+          if (started) await config.onFinish?.()
+        }
+
         return () => check({
           ...config,
           headers: { ...config.headers, [HEADER]: VERSION },
+          onStart: () => {
+            started = true
+            config.onStart?.()
+          },
+          onFinish: undefined,
           // An app's determineSuccessUsing() may accept that 200 here, but onSuccess handles it, so
           // the app's callbacks run once.
           onPrecognitionSuccess: (response) => {
@@ -227,13 +238,36 @@ export function setupPrecognitionPlus(options: { rules?: RuleValidators } = {}):
             learn(response, false)
             return config.onValidationError ? config.onValidationError(response, error) : Promise.reject(error)
           },
-        }).catch((error: unknown) => {
-          // Another origin whose CORS settings don't allow the rules header looks like a network
-          // error, so ask again without it. The form then works as plain Precognition.
-          if (!(error instanceof HttpNetworkError)) throw error
-          form.rules = null
-          return check(config)
-        })
+        }).then(
+          async (result) => {
+            await finish()
+            return result
+          },
+          async (error: unknown) => {
+            if (!(error instanceof HttpNetworkError)) {
+              await finish()
+              throw error
+            }
+
+            // Another origin whose CORS settings don't allow the rules header looks like a network
+            // error, so ask again without it, as part of the same check. Once that gets an answer,
+            // the form works as plain Precognition. When the server is out of reach it gets none,
+            // and the next check asks for the rules again.
+            const plain = () => {
+              form.rules = null
+            }
+            return check({ ...config, onBefore: undefined, onStart: undefined }).then(
+              (result) => {
+                plain()
+                return result
+              },
+              (failure: unknown) => {
+                if (failure instanceof HttpResponseError) plain()
+                throw failure
+              },
+            )
+          },
+        )
       }
 
       const { rules } = form

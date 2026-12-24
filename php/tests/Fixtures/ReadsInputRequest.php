@@ -16,6 +16,11 @@ class ReadsInputRequest extends FormRequest
             'input' => $this->input('type') === 'business',
             'helper' => request('type') === 'business',
             'json' => $this->json()->get('type') === 'business',
+            'post' => $this->post('type') === 'business',
+            'get' => $this->get('type') === 'business',
+            'bag' => $this->request->get('type') === 'business',
+            'helper bag' => request()->post('type') === 'business',
+            'method' => $this->isMethod('post') && $this->query('type') === null,
             'route' => $this->route('company') === '7' && $this->user() === null,
             'messages' => true,
         };

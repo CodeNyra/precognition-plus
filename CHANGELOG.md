@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- An app that runs `TrimStrings` after `ConvertEmptyStringsToNull` has its
+  fields checked on the server. Before, the browser could turn away a text of
+  only spaces that Laravel takes there.
+- From PHP 8.4, a form whose rules read the input with `$this->post()`,
+  `$this->get()` or `$this->request` fetches the rules again when a field
+  fails in the browser, as one that reads it with `input()`. Before, such
+  reads went unnoticed. On PHP 8.2 and 8.3 they still do.
+- When a form's first check can't reach the server, the app's `onBefore`,
+  `onStart` and `onFinish` run once, and the next check asks for the rules
+  again. Before, they ran twice, and the form worked as plain Precognition
+  until the next visit even after the server was back.
+
 ## 0.3.4 (2026-12-24)
 
 - When `rules()`, `messages()` or `attributes()` read the input, like
