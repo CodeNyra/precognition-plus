@@ -32,6 +32,11 @@
   one that your rules depend on changes, like a tenant's id, call
   `forgetPrecognitionPlus()`. A header in the config that's different every
   time, like a request id, makes every check fetch the rules.
+- A base URL set outside a check's config, like with `client.withBaseURL()`,
+  isn't seen either. Forms are told apart by their URL as the page resolves
+  it, so the same path on two hosts shares its rules and remembered answers.
+  When the base URL changes, like to another tenant's host, call
+  `forgetPrecognitionPlus()`.
 - A check with a `*` in a name, like `validate('items.*.sku')`, goes to the
   server as plain Precognition, with every touched field. laravel-precognition then
   keeps the names it stood for at that moment, like `items.0.sku`, as touched.
@@ -103,6 +108,11 @@
   HTTP client. It doesn't know about middleware of your own that changes the
   input, or client settings like axios interceptors, `withSerializer()` and
   `useHttpClient()`.
+- The server only watches a form's input while it builds the rules when the
+  request is JSON, which is all laravel-precognition's own client sends. A
+  client or serializer of your own that asks for the rules some other way,
+  like form-encoded, gets them even when `rules()` reads the input or changes
+  it with `merge()`, so the browser can turn away a value Laravel takes.
 - The browser checks a field's browser rules before its server rules. So when
   a browser rule fails and an earlier server rule fails too, like `unique` or a
   rule whose message uses `:input`, the browser shows its own rule's message,
