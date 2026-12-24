@@ -5,9 +5,8 @@ namespace CodeNyra\PrecognitionPlus;
 use CodeNyra\PrecognitionPlus\Schema\Field;
 
 /**
- * Says when a rule can go to the browser. The built-in ones live in Rules, named after Laravel's
- * rule, and an app lists its own in config/precognition-plus.php. This class itself sends a rule
- * as it is.
+ * Says when a rule can go to the browser. The built-in ones are listed in BrowserRules, and an app
+ * lists its own in config/precognition-plus.php. This class itself sends a rule as it is.
  *
  * The browser rule of a rule class is made with the rule, so it can send the rule's options.
  */

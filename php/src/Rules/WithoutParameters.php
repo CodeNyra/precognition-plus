@@ -6,11 +6,12 @@ use CodeNyra\PrecognitionPlus\BrowserRule;
 use CodeNyra\PrecognitionPlus\Schema\Field;
 
 /**
- * Plain uuid only. Version checks like uuid:4 stay on the server.
+ * Rules the browser only checks when they're written plain. With a parameter, like integer:strict,
+ * which needs an actual int, or uuid:4, they stay on the server.
  *
  * @internal
  */
-final class Uuid extends BrowserRule
+final class WithoutParameters extends BrowserRule
 {
     public function parameters(array $parameters, Field $field): ?array
     {

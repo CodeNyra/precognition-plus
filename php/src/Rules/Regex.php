@@ -7,7 +7,7 @@ use CodeNyra\PrecognitionPlus\Schema\Field;
 use CodeNyra\PrecognitionPlus\Support\JavaScriptPattern;
 
 /**
- * Sends the pattern as is when PHP and JavaScript read it the same way, and leaves it to the server otherwise.
+ * regex and not_regex. Sends the pattern as is when PHP and JavaScript read it the same way, and leaves it to the server otherwise.
  *
  * @internal
  */

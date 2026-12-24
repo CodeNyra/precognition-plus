@@ -6,7 +6,11 @@ use CodeNyra\PrecognitionPlus\BrowserRule;
 use CodeNyra\PrecognitionPlus\Schema\Field;
 use CodeNyra\PrecognitionPlus\Support\Numbers;
 
-/** @internal */
+/**
+ * digits, max_digits, min_digits and decimal.
+ *
+ * @internal
+ */
 final class Digits extends BrowserRule
 {
     public function parameters(array $parameters, Field $field): ?array
