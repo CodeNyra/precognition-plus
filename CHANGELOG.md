@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.4 (2026-12-24)
 
 - When `rules()`, `messages()` or `attributes()` read the input, like
   `$this->type === 'business'`, a field that fails in the browser fetches the
